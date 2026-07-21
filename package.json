@@ -1,0 +1,38 @@
+{
+  "name": "dunbar-app",
+  "version": "0.1.0",
+  "description": "Local-only macOS CLI that exports per-person iMessage frequency to a CSV for import into the Dunbar relationship app, with an optional single-use LAN QR handoff to auto-import on iPhone.",
+  "license": "MIT",
+  "type": "commonjs",
+  "bin": {
+    "dunbar-app": "bin/dunbar-app.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin"
+  ],
+  "keywords": [
+    "imessage",
+    "macos",
+    "csv",
+    "dunbar",
+    "contacts",
+    "chat.db",
+    "qr"
+  ],
+  "scripts": {
+    "start": "node bin/dunbar-app.js",
+    "test": "node --test \"test/*.test.js\""
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.11.1",
+    "qrcode-terminal": "^0.12.0"
+  }
+}

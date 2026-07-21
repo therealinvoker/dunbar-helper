@@ -165,8 +165,9 @@ async function run(args, { log = console.log, errlog = (m) => process.stderr.wri
     [args.facebookZip, 'facebook'],
   ]) {
     if (!flag) continue;
-    const contacts = await parseMetaArchive(flag, platform);
-    log(`  - ${platform} archive: ${contacts.length} people`);
+    const { contacts, format } = await parseMetaArchive(flag, platform);
+    const warn = format === 'html' ? ' (HTML export — imported, but JSON is more reliable)' : '';
+    log(`  - ${platform} archive: ${contacts.length} people${warn}`);
     allContacts.push(...contacts);
     anyAvailable = anyAvailable || contacts.length > 0;
   }

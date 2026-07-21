@@ -274,6 +274,121 @@ function buildFacebookArchiveFiles() {
   };
 }
 
+// ── Meta HTML export fixtures (the DEFAULT DYI format) ───────────────────────
+//
+// Mimic Meta's HTML message export: OBFUSCATED, versioned CSS classes and a per-message block of
+// [sender heading, message content, date footer]. The <title> holds the dyad's other participant;
+// a separate titled header uses its OWN class (so it can't be mistaken for the sender heading). We
+// vary content text (as real exports do) and include a localized (unparseable) date to prove it is
+// still counted but skipped for the max-timestamp.
+
+/** One message block with obfuscated-looking classes; content varies, date may be localized. */
+function htmlMessageBlock(sender, content, date) {
+  return (
+    '<div class="pam _3-95 _2ph- _a6-g uiBoxWhite noborder">' +
+    '<div class="_a6-p"><div>' +
+    `<div class="_2ph_ _a6-h _a6-i">${sender}</div>` +
+    `<div class="_2ph_ _a6-h _a6-j"><div><div></div><div>${content}</div><div></div></div></div>` +
+    `<div class="_a6-o"><div class="_2lem"></div><div class="_3-94 _a72d">${date}</div></div>` +
+    '</div></div>' +
+    '</div>'
+  );
+}
+
+/** A full Meta-style message_N.html document. `messages` = [{ sender, content, date }]. */
+function htmlThreadDoc(title, messages) {
+  const blocks = messages.map((m) => htmlMessageBlock(m.sender, m.content, m.date)).join('\n');
+  return (
+    '<!DOCTYPE html><html><head><meta charset="utf-8">' +
+    `<title>${title}</title></head><body>` +
+    // Header carries the title in its OWN class (not the sender-heading class).
+    `<div class="_3-8y _3-95"><div class="_2ph_ _a70a">${title}</div></div>` +
+    `<div class="_4t5n">${blocks}</div>` +
+    '</body></html>'
+  );
+}
+
+function htmlBytes(str) {
+  return strToU8(str);
+}
+
+/**
+ * Instagram HTML archive mirroring {@link buildInstagramArchiveFiles}:
+ *  - Alice: multi-batch (message_1 + message_2) → 3 messages, newest date wins. message_1 includes a
+ *    French/localized date that won't `Date.parse` → still counted, skipped for the max.
+ *  - "José Muñoz" stored mojibaked → proves latin1/utf8 repair through the HTML path.
+ *  - A 3-participant group thread → excluded.
+ */
+function buildInstagramHtmlArchiveFiles() {
+  return {
+    'your_instagram_activity/messages/inbox/alice_123/message_1.html': htmlBytes(
+      htmlThreadDoc('Alice Anderson', [
+        { sender: 'Me', content: 'Hey Alice!', date: 'Jan 1, 2023 10:00:00 AM' },
+        // Localized (French) date JS can't parse — and it's LATER (Feb 3) than the eventual max, so
+        // it proves the message is still counted but never becomes the max-timestamp.
+        { sender: 'Alice Anderson', content: 'Salut!', date: '3 février 2023 à 09:30' },
+      ]),
+    ),
+    'your_instagram_activity/messages/inbox/alice_123/message_2.html': htmlBytes(
+      htmlThreadDoc('Alice Anderson', [
+        { sender: 'Alice Anderson', content: 'See you soon', date: 'Jan 3, 2023 9:30:00 AM' },
+      ]),
+    ),
+    'your_instagram_activity/messages/inbox/jose_456/message_1.html': htmlBytes(
+      htmlThreadDoc(mojibake('José Muñoz'), [
+        { sender: 'Me', content: 'Hola', date: 'Feb 2, 2023 8:00:00 PM' },
+        { sender: mojibake('José Muñoz'), content: 'Buenas', date: 'Feb 2, 2023 8:05:00 PM' },
+      ]),
+    ),
+    'your_instagram_activity/messages/inbox/group_789/message_1.html': htmlBytes(
+      htmlThreadDoc('Trip Crew', [
+        { sender: 'Me', content: 'who is in?', date: 'Mar 1, 2023 1:00:00 PM' },
+        { sender: 'Pat', content: 'me!', date: 'Mar 1, 2023 1:05:00 PM' },
+        { sender: 'Sam', content: 'same', date: 'Mar 1, 2023 1:06:00 PM' },
+      ]),
+    ),
+  };
+}
+
+/** A Meta-style friends.html: one name-bearing class per row, plus a date column. */
+function htmlFriendsDoc(friends) {
+  const rows = friends
+    .map(
+      (f) =>
+        '<div class="pam _3-95 _2pi0 _2lek uiBoxWhite noborder">' +
+        `<div class="_2pin"><a href="#">${f.name}</a></div>` +
+        `<div class="_a72d">${f.date}</div>` +
+        '</div>',
+    )
+    .join('\n');
+  return (
+    '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Friends</title></head>' +
+    `<body><div class="_4t5n">${rows}</div></body></html>`
+  );
+}
+
+/**
+ * Facebook HTML archive mirroring {@link buildFacebookArchiveFiles}: a Messenger DM dyad ("Dana
+ * Doe") plus friends.html (names only, one mojibaked). Dana (DM + friend) folds into one row; the
+ * solo friend "Renée Léon" stands alone with no timestamp.
+ */
+function buildFacebookHtmlArchiveFiles() {
+  return {
+    'messages/inbox/dana_doe_001/message_1.html': htmlBytes(
+      htmlThreadDoc('Dana Doe', [
+        { sender: 'Me', content: 'yo', date: 'Apr 4, 2023 12:00:00 PM' },
+        { sender: 'Dana Doe', content: 'hi!', date: 'Apr 4, 2023 12:15:00 PM' },
+      ]),
+    ),
+    'friends_and_followers/friends.html': htmlBytes(
+      htmlFriendsDoc([
+        { name: 'Dana Doe', date: 'Jan 2, 2020 9:00:00 AM' },
+        { name: mojibake('Renée Léon'), date: 'Feb 3, 2020 9:00:00 AM' },
+      ]),
+    ),
+  };
+}
+
 /** Zip a `{ path: Uint8Array }` file map into a Meta-style `.zip` on disk. */
 function writeArchiveZip(zipPath, files) {
   fs.mkdirSync(path.dirname(zipPath), { recursive: true });
@@ -310,6 +425,10 @@ module.exports = {
   buildAddressbook,
   buildInstagramArchiveFiles,
   buildFacebookArchiveFiles,
+  buildInstagramHtmlArchiveFiles,
+  buildFacebookHtmlArchiveFiles,
+  htmlThreadDoc,
+  htmlFriendsDoc,
   writeArchiveZip,
   writeArchiveDir,
   buildFixture,

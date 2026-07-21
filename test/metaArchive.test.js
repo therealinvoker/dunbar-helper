@@ -19,6 +19,11 @@ const {
   parseFacebookFriends,
   combineAndDedupe,
   parseMetaArchive,
+  detectArchiveFormat,
+  isDateLike,
+  parseMetaHtmlDate,
+  parseHtmlThread,
+  parseFacebookFriendsHtml,
 } = require('../src/sources/metaArchive');
 const { ContactResolver } = require('../src/contacts');
 const { mergeContacts } = require('../src/pipeline');
@@ -142,8 +147,10 @@ const igZip = makeFixture.writeArchiveZip(path.join(tmp, 'instagram.zip'), makeF
 const fbDir = makeFixture.writeArchiveDir(path.join(tmp, 'facebook_dir'), makeFixture.buildFacebookArchiveFiles());
 
 test('parseMetaArchive reads a .zip, tags source=instagram, merges batches, excludes groups', async () => {
-  const contacts = await parseMetaArchive(igZip, 'instagram');
+  const { contacts, format } = await parseMetaArchive(igZip, 'instagram');
   const byName = Object.fromEntries(contacts.map((c) => [c.handle, c]));
+
+  assert.equal(format, 'json'); // JSON fixture → no HTML warning
 
   // Group thread (Pat/Sam) excluded; "Me" never emitted.
   assert.ok(!('Pat' in byName) && !('Sam' in byName) && !('Me' in byName), 'group + self excluded');
@@ -161,7 +168,7 @@ test('parseMetaArchive reads a .zip, tags source=instagram, merges batches, excl
 });
 
 test('parseMetaArchive reads an unzipped folder, tags source=facebook, parses friends', async () => {
-  const contacts = await parseMetaArchive(fbDir, 'facebook');
+  const { contacts } = await parseMetaArchive(fbDir, 'facebook');
   const byName = Object.fromEntries(contacts.map((c) => [c.handle, c]));
 
   // Dana has a DM (2 msgs) AND is a friend -> folded into one message-bearing row.
@@ -178,11 +185,110 @@ test('parseMetaArchive reads an unzipped folder, tags source=facebook, parses fr
   assert.equal(renee.lastContacted.getTime(), 0);
 });
 
-test('parseMetaArchive returns [] for a folder with no message/friends JSON', async () => {
+test('parseMetaArchive returns [] for a folder with no message/friends files', async () => {
   const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'dunbar_meta_empty_'));
   fs.writeFileSync(path.join(empty, 'readme.txt'), 'nothing here');
 
-  assert.deepEqual(await parseMetaArchive(empty, 'instagram'), []);
+  const { contacts, format } = await parseMetaArchive(empty, 'instagram');
+  assert.deepEqual(contacts, []);
+  assert.equal(format, 'json'); // nothing present → default (no warning)
+});
+
+// ── HTML export (Meta's DEFAULT format) ──────────────────────────────────────
+
+const igHtmlZip = makeFixture.writeArchiveZip(
+  path.join(tmp, 'instagram_html.zip'),
+  makeFixture.buildInstagramHtmlArchiveFiles(),
+);
+const fbHtmlDir = makeFixture.writeArchiveDir(
+  path.join(tmp, 'facebook_html_dir'),
+  makeFixture.buildFacebookHtmlArchiveFiles(),
+);
+
+test('detectArchiveFormat prefers JSON, flags HTML-only, defaults to json when neither', () => {
+  assert.equal(detectArchiveFormat(['messages/inbox/a/message_1.json']), 'json');
+  assert.equal(detectArchiveFormat(['messages/inbox/a/message_1.html']), 'html');
+  // Both present → JSON silently (structured wins).
+  assert.equal(
+    detectArchiveFormat(['messages/inbox/a/message_1.html', 'messages/inbox/a/message_1.json']),
+    'json',
+  );
+  assert.equal(detectArchiveFormat(['readme.txt']), 'json');
+});
+
+test('isDateLike / parseMetaHtmlDate: parse English, tolerate glued am/pm, skip localized', () => {
+  assert.equal(isDateLike('Jan 3, 2023 9:30:00 AM'), true);
+  assert.equal(isDateLike('1 janv. 2023, 11:00'), true); // localized still detected as a date
+  assert.equal(isDateLike('Alice Anderson'), false);
+
+  assert.equal(parseMetaHtmlDate('Jan 3, 2023 9:30:00 AM'), Date.parse('Jan 3, 2023 9:30:00 AM'));
+  // Narrow-space + glued am/pm normalization.
+  assert.equal(parseMetaHtmlDate('Feb 2, 2023 8:05:00\u202fpm'), Date.parse('Feb 2, 2023 8:05:00 pm'));
+  // A locale JS can't parse → undefined (message still counted upstream, skipped for the max).
+  assert.equal(parseMetaHtmlDate('3 février 2023 à 09:30'), undefined);
+});
+
+test('parseHtmlThread extracts participants + count + max, class-agnostically', () => {
+  const html = makeFixture.htmlThreadDoc('Alice Anderson', [
+    { sender: 'Me', content: 'Hey!', date: 'Jan 1, 2023 10:00:00 AM' },
+    { sender: 'Alice Anderson', content: 'yo', date: '3 février 2023 à 09:30' }, // localized → counted, no ts
+  ]);
+
+  const parsed = parseHtmlThread(html);
+
+  assert.deepEqual(parsed.participants.sort(), ['Alice Anderson', 'Me']);
+  assert.equal(parsed.messageCount, 2); // both counted (localized date still counts)
+  assert.deepEqual(parsed.timestamps, [Date.parse('Jan 1, 2023 10:00:00 AM')]); // only the parseable one
+});
+
+test('parseMetaArchive reads an HTML .zip, reports format=html, matches the JSON behavior', async () => {
+  const { contacts, format } = await parseMetaArchive(igHtmlZip, 'instagram');
+  const byName = Object.fromEntries(contacts.map((c) => [c.handle, c]));
+
+  assert.equal(format, 'html'); // drives the "re-request JSON" warning
+
+  // Group (Pat/Sam) excluded; self ("Me") never emitted — same as JSON.
+  assert.ok(!('Pat' in byName) && !('Sam' in byName) && !('Me' in byName), 'group + self excluded');
+
+  // Alice: message_1 (2 msgs, one localized) + message_2 (1 msg) merged → 3 msgs; newest parseable
+  // timestamp (Jan 3) wins even though a later message carried an unparseable localized date.
+  const alice = byName['Alice Anderson'];
+  assert.ok(alice, 'Alice parsed from HTML');
+  assert.equal(alice.source, 'instagram');
+  assert.equal(alice.messageCount, 3);
+  assert.equal(alice.lastContacted.getTime(), Date.parse('Jan 3, 2023 9:30:00 AM'));
+
+  // Mojibake repaired end-to-end through the HTML + zip round-trip.
+  assert.ok('José Muñoz' in byName, 'mojibake repaired from HTML archive bytes');
+});
+
+test('parseMetaArchive reads an HTML friends.html folder (format=html), folds DM + friend', async () => {
+  const { contacts, format } = await parseMetaArchive(fbHtmlDir, 'facebook');
+  const byName = Object.fromEntries(contacts.map((c) => [c.handle, c]));
+
+  assert.equal(format, 'html');
+
+  // Dana has a DM (2 msgs) AND is a friend → one message-bearing row.
+  const dana = byName['Dana Doe'];
+  assert.ok(dana, 'Dana parsed from HTML');
+  assert.equal(dana.messageCount, 2);
+  assert.equal(dana.lastContacted.getTime(), Date.parse('Apr 4, 2023 12:15:00 PM'));
+
+  // Solo friend (no DM) surfaces name-only, mojibake repaired.
+  const renee = byName['Renée Léon'];
+  assert.ok(renee, 'solo HTML friend parsed (mojibake repaired)');
+  assert.equal(renee.messageCount, 0);
+});
+
+test('parseFacebookFriendsHtml reads name rows (mojibake repaired), skips dates', () => {
+  const html = makeFixture.htmlFriendsDoc([
+    { name: 'Sam Carter', date: 'Jan 2, 2020 9:00:00 AM' },
+    { name: makeFixture.mojibake('Renée Léon'), date: 'Feb 3, 2020 9:00:00 AM' },
+  ]);
+
+  const people = parseFacebookFriendsHtml(html).map((p) => p.name).sort();
+
+  assert.deepEqual(people, ['Renée Léon', 'Sam Carter']);
 });
 
 // ── Cross-source merge through the SAME pipeline ─────────────────────────────
@@ -196,7 +302,7 @@ test('a name-only Instagram row fuses with an iMessage person via the Contacts r
 
   const resolver = new ContactResolver([abDb]);
   const iMessage = new IMessageSource(chatDb).fetchContacts(since);
-  const instagram = await parseMetaArchive(igZip, 'instagram');
+  const { contacts: instagram } = await parseMetaArchive(igZip, 'instagram');
 
   const people = mergeContacts([...iMessage, ...instagram], resolver);
   const byName = Object.fromEntries(people.map((p) => [p.name, p]));

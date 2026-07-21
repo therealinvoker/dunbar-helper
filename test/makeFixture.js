@@ -10,9 +10,15 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
+const { strToU8, zipSync } = require('fflate');
 
 const MAC_EPOCH_OFFSET = 978_307_200;
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Encode a real UTF-8 string into the latin1 double-encoding Meta produces ("José" -> "JosÃ©"). */
+function mojibake(s) {
+  return String.fromCharCode(...strToU8(s));
+}
 
 /** UTC Date -> nanoseconds since 2001 (modern chat.db format). Exact via BigInt. */
 function toMacNs(date) {
@@ -204,6 +210,87 @@ COMMIT;
   runSqlite(dbPath, sql);
 }
 
+// ── Meta "Download Your Information" archive fixtures (Instagram + Facebook) ──
+//
+// Build a small synthetic DYI archive as a `{ relativePath: Uint8Array }` map, then zip it (fflate)
+// or write it to a folder. Proves: multi-batch thread merge, group-chat exclusion, mojibake repair,
+// friends.json parsing, and IG-vs-FB source tagging. Names mirror the AddressBook fixture (Alice
+// Anderson) so a name-only Meta row can fuse with her phone/email person via the resolver.
+
+/** Serialize a Meta thread (participants + messages) to JSON bytes. */
+function threadBytes(participantNames, timestamps) {
+  const thread = {
+    participants: participantNames.map((name) => ({ name })),
+    messages: timestamps.map((timestamp_ms) => ({ timestamp_ms })),
+  };
+  return strToU8(JSON.stringify(thread));
+}
+
+/**
+ * A synthetic Instagram archive:
+ *  - Alice Anderson: multi-batch thread (message_1 + message_2) -> counts sum, newest ts wins, and
+ *    the name ties to the AddressBook's Alice so she merges across sources.
+ *  - "José Muñoz" stored mojibaked -> proves the latin1/utf8 repair.
+ *  - A 3-participant group thread -> must be excluded.
+ */
+function buildInstagramArchiveFiles() {
+  return {
+    'your_instagram_activity/messages/inbox/alice_123/message_1.json': threadBytes(
+      ['Me', 'Alice Anderson'],
+      [100, 200],
+    ),
+    'your_instagram_activity/messages/inbox/alice_123/message_2.json': threadBytes(
+      ['Me', 'Alice Anderson'],
+      [300],
+    ),
+    'your_instagram_activity/messages/inbox/jose_456/message_1.json': threadBytes(
+      ['Me', mojibake('José Muñoz')],
+      [1_700_000_000_000],
+    ),
+    'your_instagram_activity/messages/inbox/group_789/message_1.json': threadBytes(
+      ['Me', 'Pat', 'Sam'],
+      [50, 60],
+    ),
+  };
+}
+
+/**
+ * A synthetic Facebook archive:
+ *  - A Messenger DM dyad ("Dana Doe") -> message-bearing row.
+ *  - friends.json (names only, one mojibaked) -> a friend who also DMs is folded; a solo friend
+ *    stands alone with no timestamp.
+ */
+function buildFacebookArchiveFiles() {
+  return {
+    'messages/inbox/dana_doe_001/message_1.json': threadBytes(['Me', 'Dana Doe'], [900, 950]),
+    'friends_and_followers/friends.json': strToU8(
+      JSON.stringify({
+        friends: [
+          { name: 'Dana Doe', timestamp: 111 },
+          { name: mojibake('Renée Léon'), timestamp: 222 },
+        ],
+      }),
+    ),
+  };
+}
+
+/** Zip a `{ path: Uint8Array }` file map into a Meta-style `.zip` on disk. */
+function writeArchiveZip(zipPath, files) {
+  fs.mkdirSync(path.dirname(zipPath), { recursive: true });
+  fs.writeFileSync(zipPath, Buffer.from(zipSync(files)));
+  return zipPath;
+}
+
+/** Write a `{ path: Uint8Array }` file map to an unzipped archive folder on disk. */
+function writeArchiveDir(root, files) {
+  for (const [rel, bytes] of Object.entries(files)) {
+    const abs = path.join(root, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, Buffer.from(bytes));
+  }
+  return root;
+}
+
 function buildFixture(outDir) {
   const chatDb = path.join(outDir, 'chat.db');
   const whatsappDb = path.join(outDir, 'ChatStorage.sqlite');
@@ -217,9 +304,14 @@ function buildFixture(outDir) {
 module.exports = {
   toMacNs,
   toMacSeconds,
+  mojibake,
   buildChatDb,
   buildWhatsAppDb,
   buildAddressbook,
+  buildInstagramArchiveFiles,
+  buildFacebookArchiveFiles,
+  writeArchiveZip,
+  writeArchiveDir,
   buildFixture,
 };
 

@@ -16,9 +16,9 @@ const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
 
-const { HANDLE_EMAIL } = require('./models');
+const { HANDLE_EMAIL, HANDLE_NAME } = require('./models');
 const { queryDb } = require('./sqlite');
-const { normalizeEmail, normalizePhone, phoneMatchKey } = require('./utils');
+const { nameMatchKey, normalizeEmail, normalizePhone, phoneMatchKey } = require('./utils');
 
 const ADDRESSBOOK_DIR = path.join(
   os.homedir(),
@@ -104,6 +104,9 @@ class ContactResolver {
     this._phones = new Map();
     // normalized email -> { contactKey, displayName }
     this._emails = new Map();
+    // normalized display name -> { contactKey, displayName }. Lets a name-only Meta handle merge
+    // with a phone/email person that resolves to the SAME record (shared contactKey).
+    this._names = new Map();
     this.loadedDbCount = 0;
 
     const paths = dbPaths !== null ? dbPaths : addressbookDbPaths();
@@ -118,7 +121,7 @@ class ContactResolver {
   }
 
   get available() {
-    return this._phones.size > 0 || this._emails.size > 0;
+    return this._phones.size > 0 || this._emails.size > 0 || this._names.size > 0;
   }
 
   _loadDb(dbPath) {
@@ -131,7 +134,12 @@ class ContactResolver {
       const name = displayName(r.ZFIRSTNAME, r.ZLASTNAME, r.ZORGANIZATION, r.ZNICKNAME);
       if (!name) continue;
       // contactKey is namespaced by db path so PKs from different DBs never collide.
-      records.set(r.Z_PK, { contactKey: `${dbPath}#${r.Z_PK}`, displayName: name });
+      const contact = { contactKey: `${dbPath}#${r.Z_PK}`, displayName: name };
+      records.set(r.Z_PK, contact);
+      // Index by normalized name so a name-only Meta handle can resolve to this same record.
+      // First writer wins (stable), matching the phone/email maps.
+      const nameKey = nameMatchKey(name);
+      if (nameKey && !this._names.has(nameKey)) this._names.set(nameKey, contact);
     }
 
     const phoneRows = queryDb(
@@ -164,6 +172,9 @@ class ContactResolver {
     if (handleType === HANDLE_EMAIL) {
       return this._emails.get(normalizeEmail(handle)) || null;
     }
+    if (handleType === HANDLE_NAME) {
+      return this._names.get(nameMatchKey(handle)) || null;
+    }
     return this._phones.get(phoneMatchKey(handle)) || null;
   }
 
@@ -171,7 +182,9 @@ class ContactResolver {
   displayFor(handle, handleType) {
     const resolved = this.resolve(handle, handleType);
     if (resolved) return resolved.displayName;
-    return handleType === HANDLE_EMAIL ? handle : normalizePhone(handle);
+    if (handleType === HANDLE_EMAIL) return handle;
+    if (handleType === HANDLE_NAME) return handle;
+    return normalizePhone(handle);
   }
 }
 

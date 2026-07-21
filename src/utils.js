@@ -67,6 +67,18 @@ function normalizeEmail(raw) {
   return raw.trim().toLowerCase();
 }
 
+/**
+ * Stable comparison key for matching the same person by display name across sources (Meta archives
+ * are name-only). Lowercases and strips everything but [a-z0-9] so "José Muñoz" and "Jose Munoz"
+ * collapse together — matching the phone's `normName` in meta-import.ts. Returns '' when there's no
+ * usable name (never merge on an empty key).
+ */
+function nameMatchKey(raw) {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
 module.exports = {
   MAC_EPOCH_OFFSET,
   NS_THRESHOLD,
@@ -78,4 +90,5 @@ module.exports = {
   normalizePhone,
   phoneMatchKey,
   normalizeEmail,
+  nameMatchKey,
 };

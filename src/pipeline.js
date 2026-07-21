@@ -3,8 +3,8 @@
 // Merge SourceContacts from one or more sources into one Person row per real person.
 // Ported from dunbar_helper/pipeline.py.
 
-const { HANDLE_EMAIL } = require('./models');
-const { normalizeEmail, normalizePhone } = require('./utils');
+const { HANDLE_EMAIL, HANDLE_NAME } = require('./models');
+const { nameMatchKey, normalizeEmail, normalizePhone } = require('./utils');
 
 class Accumulator {
   constructor() {
@@ -22,6 +22,9 @@ class Accumulator {
     }
     if (contact.handleType === HANDLE_EMAIL) {
       this.emails.add(normalizeEmail(contact.handle));
+    } else if (contact.handleType === HANDLE_NAME) {
+      // Name-only (Meta) handle: no phone/email column to fill — the person is keyed by name (or by
+      // the resolved contact). The display name is carried via the `name` arg above.
     } else {
       this.phones.add(normalizePhone(contact.handle));
     }
@@ -59,6 +62,12 @@ function mergeContacts(contacts, resolver) {
     } else if (contact.handleType === HANDLE_EMAIL) {
       key = `email:${normalizeEmail(contact.handle)}`;
       name = normalizeEmail(contact.handle);
+    } else if (contact.handleType === HANDLE_NAME) {
+      // Name-only (Meta) handle with no Contacts match: key by normalized name so Instagram +
+      // Facebook rows for the same person fold together and stand on their own; they can't fuse
+      // with a phone/email person unless the resolver tied the name above.
+      key = `name:${nameMatchKey(contact.handle)}`;
+      name = contact.handle;
     } else {
       key = `phone:${normalizePhone(contact.handle)}`;
       name = normalizePhone(contact.handle);

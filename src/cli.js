@@ -11,6 +11,7 @@ const { writeCsv } = require('./csvWriter');
 const { mergeContacts } = require('./pipeline');
 const { IMessageSource, DEFAULT_CHAT_DB } = require('./sources/imessage');
 const { WhatsAppSource, DEFAULT_WHATSAPP_DB } = require('./sources/whatsapp');
+const { parseMetaArchive } = require('./sources/metaArchive');
 const { runHandoff } = require('./serve');
 
 const DEFAULT_OUTPUT = path.join(os.homedir(), 'Desktop', 'dunbar-messages.csv');
@@ -22,20 +23,24 @@ const FULL_DISK_ACCESS_HINT =
   '  System Settings > Privacy & Security > Full Disk Access > enable your terminal app,\n' +
   '  then fully quit and reopen it and run again.\n';
 
-const USAGE = `Usage: dunbar-app [output] [--years N] [--chat-db PATH] [--whatsapp-db PATH] [--no-contacts] [--no-serve]
+const USAGE = `Usage: dunbar-app [output] [--years N] [--chat-db PATH] [--whatsapp-db PATH]
+                  [--instagram-zip PATH] [--facebook-zip PATH] [--no-contacts] [--no-serve]
 
 Export per-person message frequency from local macOS message stores (iMessage and, when the
 native WhatsApp Mac app is installed with history synced, WhatsApp) to a CSV for import into the
-Dunbar app. Read-only; nothing leaves this machine (the optional QR handoff is LAN-only and
-single-use). Sources for the same phone merge into one person (source column e.g. "imessage,whatsapp").
+Dunbar app. Optionally fold in Instagram/Facebook "Download Your Information" archives (name-keyed).
+Read-only; nothing leaves this machine (the optional QR handoff is LAN-only and single-use).
+Sources for the same person merge into one row (source column e.g. "imessage,whatsapp,instagram").
 
-  output             CSV output path (default: ${DEFAULT_OUTPUT})
-  --years N          Lookback window in years (default: ${DEFAULT_LOOKBACK_YEARS})
-  --chat-db PATH     Path to chat.db (default: ${DEFAULT_CHAT_DB}). Useful for testing fixtures.
-  --whatsapp-db PATH Path to WhatsApp ChatStorage.sqlite (default: ${DEFAULT_WHATSAPP_DB}). Useful for testing fixtures.
-  --no-contacts      Skip Contacts/AddressBook name resolution; use raw handles.
-  --no-serve         Skip the LAN QR handoff; only write the CSV.
-  -h, --help         Show this help and exit.`;
+  output               CSV output path (default: ${DEFAULT_OUTPUT})
+  --years N            Lookback window in years (default: ${DEFAULT_LOOKBACK_YEARS})
+  --chat-db PATH       Path to chat.db (default: ${DEFAULT_CHAT_DB}). Useful for testing fixtures.
+  --whatsapp-db PATH   Path to WhatsApp ChatStorage.sqlite (default: ${DEFAULT_WHATSAPP_DB}). Useful for testing fixtures.
+  --instagram-zip PATH Instagram DYI archive (.zip or unzipped folder) to include (name-keyed).
+  --facebook-zip PATH  Facebook DYI archive (.zip or unzipped folder) to include (name-keyed).
+  --no-contacts        Skip Contacts/AddressBook name resolution; use raw handles.
+  --no-serve           Skip the LAN QR handoff; only write the CSV.
+  -h, --help           Show this help and exit.`;
 
 /** Construct the list of enabled sources. Add new sources here (e.g. new WhatsAppSource()). */
 function buildSources(args) {
@@ -52,6 +57,8 @@ function parseArgs(argv) {
     years: DEFAULT_LOOKBACK_YEARS,
     chatDb: DEFAULT_CHAT_DB,
     whatsappDb: DEFAULT_WHATSAPP_DB,
+    instagramZip: null,
+    facebookZip: null,
     noContacts: false,
     noServe: false,
     help: false,
@@ -83,6 +90,18 @@ function parseArgs(argv) {
         const value = argv[++i];
         if (value === undefined) throw new Error('--whatsapp-db requires a path');
         args.whatsappDb = value;
+        break;
+      }
+      case '--instagram-zip': {
+        const value = argv[++i];
+        if (value === undefined) throw new Error('--instagram-zip requires a path');
+        args.instagramZip = value;
+        break;
+      }
+      case '--facebook-zip': {
+        const value = argv[++i];
+        if (value === undefined) throw new Error('--facebook-zip requires a path');
+        args.facebookZip = value;
         break;
       }
       case '--no-contacts':
@@ -137,6 +156,19 @@ async function run(args, { log = console.log, errlog = (m) => process.stderr.wri
     const contacts = source.fetchContacts(since);
     log(`  - ${source.sourceName}: ${contacts.length} 1:1 handles`);
     allContacts.push(...contacts);
+  }
+
+  // Meta DYI archives are name-keyed files (not live DBs), so they're parsed separately and folded
+  // into the SAME merge as the message sources.
+  for (const [flag, platform] of [
+    [args.instagramZip, 'instagram'],
+    [args.facebookZip, 'facebook'],
+  ]) {
+    if (!flag) continue;
+    const contacts = await parseMetaArchive(flag, platform);
+    log(`  - ${platform} archive: ${contacts.length} people`);
+    allContacts.push(...contacts);
+    anyAvailable = anyAvailable || contacts.length > 0;
   }
 
   if (!anyAvailable) {

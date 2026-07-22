@@ -4,6 +4,7 @@
 // Ported from dunbar_helper/pipeline.py.
 
 const { HANDLE_EMAIL, HANDLE_NAME } = require('./models');
+const { contactPhotoDataUri } = require('./contacts');
 const { nameMatchKey, normalizeEmail, normalizePhone } = require('./utils');
 
 class Accumulator {
@@ -14,11 +15,17 @@ class Accumulator {
     this.sources = []; // ordered, de-duplicated
     this.messageCount = 0;
     this.lastContacted = null; // Date | null
+    this.photo = ''; // data URI from the resolved Contacts record, when it has a likeness
   }
 
-  add(contact, name) {
+  add(contact, name, photo) {
     if (name && !this.name) {
       this.name = name;
+    }
+    // First real photo wins (stable). Only a Contacts-resolved handle carries one; message-source /
+    // Meta rows pass '' so they never clobber a photo an earlier handle already contributed.
+    if (photo && !this.photo) {
+      this.photo = photo;
     }
     if (contact.handleType === HANDLE_EMAIL) {
       this.emails.add(normalizeEmail(contact.handle));
@@ -56,6 +63,9 @@ function mergeContacts(contacts, resolver) {
     const resolved = resolver.resolve(contact.handle, contact.handleType);
     let key;
     let name;
+    // Only a Contacts-resolved handle can carry a likeness; unresolved handles get ''. Computed
+    // lazily (sips runs once per resolved contact, memoized) so unexported records cost nothing.
+    const photo = resolved !== null ? contactPhotoDataUri(resolved) : '';
     if (resolved !== null) {
       key = `contact:${resolved.contactKey}`;
       name = resolved.displayName;
@@ -74,7 +84,7 @@ function mergeContacts(contacts, resolver) {
     }
 
     if (!groups.has(key)) groups.set(key, new Accumulator());
-    groups.get(key).add(contact, name);
+    groups.get(key).add(contact, name, photo);
   }
 
   const people = [];
@@ -90,6 +100,7 @@ function mergeContacts(contacts, resolver) {
       source: acc.sources.join(','),
       messageCount: acc.messageCount,
       lastContactedAt: acc.lastContacted, // guaranteed set: every acc has >=1 contact
+      photo: acc.photo, // '' when the person has no Contacts likeness
     });
   }
 

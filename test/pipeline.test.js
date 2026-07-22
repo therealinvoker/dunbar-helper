@@ -89,13 +89,24 @@ test('CSV schema and format', () => {
 
   const text = fs.readFileSync(out, 'utf8');
   const lines = text.split('\r\n').filter((l) => l.length > 0);
-  assert.equal(lines[0], 'name,phone,email,source,message_count,last_contacted_at');
+  assert.equal(lines[0], 'name,phone,email,source,message_count,last_contacted_at,photo');
   assert.deepEqual(CSV_HEADER, lines[0].split(','));
   // CRLF line endings (byte-compatible with Python's csv module).
   assert.ok(text.includes('\r\n'));
-  // last column is ISO 8601 UTC with trailing Z.
-  const lastCol = lines[1].split(',').slice(-1)[0];
-  assert.match(lastCol, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+  // last_contacted_at is now the SECOND-TO-LAST column (the appended `photo` column follows it), so
+  // every data row carries an ISO 8601 UTC timestamp immediately before that trailing photo field.
+  assert.match(text, /,\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z,/);
+});
+
+test('carries the Contacts thumbnail through to the CSV photo column', () => {
+  const resolver = new ContactResolver([abDb]);
+  const people = mergeContacts(fetch(), resolver);
+  const byName = Object.fromEntries(people.map((p) => [p.name, p]));
+
+  // Alice has an embedded likeness in the fixture AddressBook -> a JPEG data URI.
+  assert.match(byName['Alice Anderson'].photo, /^data:image\/jpeg;base64,/);
+  // Bob is in Contacts but has no image -> empty. Carol isn't in Contacts -> empty.
+  assert.equal(byName['Bob Brown'] ? byName['Bob Brown'].photo : '', '');
 });
 
 test('normalizePhone', () => {

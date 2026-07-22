@@ -10,8 +10,18 @@ const fs = require('node:fs');
 
 const { isoUtc } = require('./utils');
 
-// The importer in the Dunbar app depends on this header EXACTLY. Do not reorder/rename.
-const CSV_HEADER = ['name', 'phone', 'email', 'source', 'message_count', 'last_contacted_at'];
+// The importer in the Dunbar app depends on this header EXACTLY. Do not reorder/rename existing
+// columns. New columns are APPENDED at the end (the app maps by header name, so older importers that
+// don't know `photo` simply ignore the extra column — forward/backward compatible).
+const CSV_HEADER = [
+  'name',
+  'phone',
+  'email',
+  'source',
+  'message_count',
+  'last_contacted_at',
+  'photo',
+];
 
 /** QUOTE_MINIMAL: quote only fields containing the delimiter, quote char, CR, or LF. */
 function csvField(value) {
@@ -43,6 +53,9 @@ function writeCsv(people, outPath) {
       person.source,
       person.messageCount,
       isoUtc(person.lastContactedAt),
+      // A `data:image/jpeg;base64,…` URI (contains commas → csvField quotes it) or '' when the
+      // person has no Contacts likeness.
+      person.photo || '',
     ]);
     count += 1;
   }

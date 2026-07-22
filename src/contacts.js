@@ -15,6 +15,8 @@
 const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
+const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
 
 const { HANDLE_EMAIL, HANDLE_NAME } = require('./models');
 const { queryDb } = require('./sqlite');
@@ -26,6 +28,86 @@ const ADDRESSBOOK_DIR = path.join(
   'Application Support',
   'AddressBook',
 );
+
+// Longest edge (px) of the thumbnail we embed in the CSV, and the JPEG quality passed to macOS
+// `sips`. A saved AddressBook likeness can be 100 KB+; downscaling to a small square JPEG keeps the
+// per-row data URI in the single-digit-KB range so a CSV with hundreds of photos stays LAN-friendly.
+const PHOTO_MAX_EDGE_PX = 96;
+const PHOTO_JPEG_QUALITY = 'low';
+
+/**
+ * AddressBook stores a contact's likeness in ZABCDRECORD.ZTHUMBNAILIMAGEDATA / .ZIMAGEDATA as a
+ * BLOB whose FIRST byte is a type tag: 0x01 = the embedded image bytes follow inline; 0x02 = an
+ * external UUID reference (the pixels live elsewhere) which we can't read here. Return the inline
+ * image bytes (tag stripped) for an embedded blob, else null.
+ */
+function embeddedImageBytes(blob) {
+  if (!blob || blob.length < 4 || blob[0] !== 0x01) return null;
+  return blob.subarray(1);
+}
+
+/**
+ * Downscale/re-encode raw image bytes to a small JPEG `data:` URI using macOS `sips` (always present
+ * on darwin — the only platform this tool runs on — so no third-party image dependency). Writes to a
+ * temp file, resizes with `sips -Z`, reads the result back as base64. Returns null on any failure so
+ * a single unreadable photo never aborts the export; the person just falls back to initials.
+ */
+function thumbnailDataUri(imageBytes) {
+  if (!imageBytes || imageBytes.length === 0) return null;
+  const id = crypto.randomBytes(8).toString('hex');
+  const inPath = path.join(os.tmpdir(), `dunbar-ab-${id}.img`);
+  const outPath = path.join(os.tmpdir(), `dunbar-ab-${id}.jpg`);
+  try {
+    fs.writeFileSync(inPath, imageBytes);
+    execFileSync(
+      'sips',
+      [
+        '-Z',
+        String(PHOTO_MAX_EDGE_PX),
+        '-s',
+        'format',
+        'jpeg',
+        '-s',
+        'formatOptions',
+        PHOTO_JPEG_QUALITY,
+        inPath,
+        '--out',
+        outPath,
+      ],
+      { stdio: 'ignore' },
+    );
+    const jpeg = fs.readFileSync(outPath);
+    if (!jpeg.length) return null;
+    return `data:image/jpeg;base64,${jpeg.toString('base64')}`;
+  } catch {
+    return null;
+  } finally {
+    try {
+      fs.rmSync(inPath, { force: true });
+    } catch {
+      /* best-effort cleanup */
+    }
+    try {
+      fs.rmSync(outPath, { force: true });
+    } catch {
+      /* best-effort cleanup */
+    }
+  }
+}
+
+/**
+ * Lazily produce a contact's thumbnail `data:` URI (or '' when it has no usable embedded photo),
+ * memoizing the result on the contact object. Deferred so `sips` runs ONLY for the contacts that
+ * actually make it into the exported CSV — not for every record loaded into the lookup maps — and
+ * the raw blob is released after the first conversion.
+ */
+function contactPhotoDataUri(contact) {
+  if (!contact) return '';
+  if (contact._photo !== undefined) return contact._photo;
+  contact._photo = thumbnailDataUri(contact.photoBlob) || '';
+  contact.photoBlob = null;
+  return contact._photo;
+}
 
 /** Minimal glob matcher supporting a single `*` segment, mirroring the Python glob patterns. */
 function globPaths(pattern) {
@@ -125,16 +207,23 @@ class ContactResolver {
   }
 
   _loadDb(dbPath) {
-    const records = new Map(); // Z_PK -> { contactKey, displayName }
+    const records = new Map(); // Z_PK -> { contactKey, displayName, photoBlob }
     const recordRows = queryDb(
       dbPath,
-      'SELECT Z_PK, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION, ZNICKNAME FROM ZABCDRECORD',
+      'SELECT Z_PK, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION, ZNICKNAME, ' +
+        'ZTHUMBNAILIMAGEDATA, ZIMAGEDATA FROM ZABCDRECORD',
     );
     for (const r of recordRows) {
       const name = displayName(r.ZFIRSTNAME, r.ZLASTNAME, r.ZORGANIZATION, r.ZNICKNAME);
       if (!name) continue;
+      // Prefer the (smaller) thumbnail blob; fall back to the full image when the thumbnail is an
+      // external reference rather than embedded bytes. The heavy sips downscale is deferred to
+      // contactPhotoDataUri() so it runs only for exported people. `subarray` keeps only the chosen
+      // blob's buffer alive (the tag byte is stripped later).
+      const photoBlob =
+        embeddedImageBytes(r.ZTHUMBNAILIMAGEDATA) || embeddedImageBytes(r.ZIMAGEDATA) || null;
       // contactKey is namespaced by db path so PKs from different DBs never collide.
-      const contact = { contactKey: `${dbPath}#${r.Z_PK}`, displayName: name };
+      const contact = { contactKey: `${dbPath}#${r.Z_PK}`, displayName: name, photoBlob };
       records.set(r.Z_PK, contact);
       // Index by normalized name so a name-only Meta handle can resolve to this same record.
       // First writer wins (stable), matching the phone/email maps.
@@ -188,4 +277,11 @@ class ContactResolver {
   }
 }
 
-module.exports = { ContactResolver, addressbookDbPaths, ADDRESSBOOK_DIR };
+module.exports = {
+  ContactResolver,
+  addressbookDbPaths,
+  ADDRESSBOOK_DIR,
+  contactPhotoDataUri,
+  embeddedImageBytes,
+  thumbnailDataUri,
+};

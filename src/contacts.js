@@ -176,6 +176,34 @@ function displayName(first, last, org, nick) {
   return (nick || org || '').trim();
 }
 
+/**
+ * Index `contact` under `key` in `map`, preferring a card that carries an embedded likeness.
+ *
+ * First-writer-wins keeps the winning card's IDENTITY stable (its displayName / contactKey), so
+ * merge grouping and displayed names are unchanged. BUT when the already-indexed card has no
+ * embedded photo and this duplicate does, we adopt the duplicate's `photoBlob` onto the stored
+ * contact. Without this, a photoless duplicate Contacts card (extremely common — e.g. a local
+ * card plus a Google/iCloud card sharing one phone number) that happened to load first would
+ * SHADOW a real face: the resolver returned the photoless card and the person fell back to
+ * initials even though another card for the same number/email/name has a picture.
+ *
+ * Returns the (possibly photo-upgraded) contact now stored under `key`, or null for an empty key.
+ */
+function indexContactByKey(map, key, contact) {
+  if (!key) return null;
+  const existing = map.get(key);
+  if (!existing) {
+    map.set(key, contact);
+    return contact;
+  }
+  // Same match key => same person/number across duplicate cards. Fill a missing likeness only;
+  // never downgrade a photo the first card already had.
+  if (!existing.photoBlob && contact.photoBlob) {
+    existing.photoBlob = contact.photoBlob;
+  }
+  return existing;
+}
+
 class ContactResolver {
   /**
    * @param {string[]|null} dbPaths Explicit DB paths. `[]` disables resolution; `null` (default)
@@ -226,9 +254,9 @@ class ContactResolver {
       const contact = { contactKey: `${dbPath}#${r.Z_PK}`, displayName: name, photoBlob };
       records.set(r.Z_PK, contact);
       // Index by normalized name so a name-only Meta handle can resolve to this same record.
-      // First writer wins (stable), matching the phone/email maps.
-      const nameKey = nameMatchKey(name);
-      if (nameKey && !this._names.has(nameKey)) this._names.set(nameKey, contact);
+      // First writer wins for identity (stable), but a photoless first card never shadows a
+      // later same-name card's likeness (see indexContactByKey).
+      indexContactByKey(this._names, nameMatchKey(name), contact);
     }
 
     const phoneRows = queryDb(
@@ -238,8 +266,8 @@ class ContactResolver {
     for (const r of phoneRows) {
       const contact = records.get(r.ZOWNER);
       if (contact && r.ZFULLNUMBER) {
-        const key = phoneMatchKey(String(r.ZFULLNUMBER));
-        if (!this._phones.has(key)) this._phones.set(key, contact);
+        // First writer wins for identity, but a photoless duplicate can't shadow a real face.
+        indexContactByKey(this._phones, phoneMatchKey(String(r.ZFULLNUMBER)), contact);
       }
     }
 
@@ -250,8 +278,8 @@ class ContactResolver {
     for (const r of emailRows) {
       const contact = records.get(r.ZOWNER);
       if (contact && r.ZADDRESS) {
-        const key = normalizeEmail(String(r.ZADDRESS));
-        if (!this._emails.has(key)) this._emails.set(key, contact);
+        // First writer wins for identity, but a photoless duplicate can't shadow a real face.
+        indexContactByKey(this._emails, normalizeEmail(String(r.ZADDRESS)), contact);
       }
     }
   }
@@ -372,6 +400,7 @@ module.exports = {
   ADDRESSBOOK_DIR,
   contactPhotoDataUri,
   embeddedImageBytes,
+  indexContactByKey,
   thumbnailDataUri,
   listAddressBookPeople,
 };

@@ -34,6 +34,7 @@
   "dependencies": {
     "better-sqlite3": "^12.11.1",
     "fflate": "^0.8.3",
+    "imapflow": "^1.4.9",
     "qrcode-terminal": "^0.12.0"
   }
 }

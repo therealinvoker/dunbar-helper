@@ -11,6 +11,8 @@ const { writeCsv } = require('./csvWriter');
 const { mergeContacts } = require('./pipeline');
 const { IMessageSource, DEFAULT_CHAT_DB } = require('./sources/imessage');
 const { WhatsAppSource, DEFAULT_WHATSAPP_DB } = require('./sources/whatsapp');
+const { CalendarSource, defaultCalendarDb } = require('./sources/calendar');
+const { IMAPSource } = require('./sources/imap');
 const { parseMetaArchive } = require('./sources/metaArchive');
 const { runHandoff } = require('./serve');
 
@@ -24,23 +26,31 @@ const FULL_DISK_ACCESS_HINT =
   '  then fully quit and reopen it and run again.\n';
 
 const USAGE = `Usage: dunbar-app [output] [--years N] [--chat-db PATH] [--whatsapp-db PATH]
-                  [--instagram-zip PATH] [--facebook-zip PATH] [--no-contacts] [--no-serve]
+                  [--calendar-db PATH] [--instagram-zip PATH] [--facebook-zip PATH]
+                  [--no-contacts] [--no-serve]
 
-Export per-person message frequency from local macOS message stores (iMessage and, when the
-native WhatsApp Mac app is installed with history synced, WhatsApp) to a CSV for import into the
-Dunbar app. Optionally fold in Instagram/Facebook "Download Your Information" archives (name-keyed).
+Export per-person message frequency from local macOS stores (iMessage; WhatsApp when the native
+Mac app is installed with history synced; and the local Calendar store) to a CSV for import into
+the Dunbar app. Optionally fold in Instagram/Facebook "Download Your Information" archives
+(name-keyed) and, when IMAP credentials are supplied via the environment, Email (headers-only).
 Read-only; nothing leaves this machine (the optional QR handoff is LAN-only and single-use).
-Sources for the same person merge into one row (source column e.g. "imessage,whatsapp,instagram").
+Sources for the same person merge into one row (source column e.g. "imessage,whatsapp,calendar").
 
   output               CSV output path (default: ${DEFAULT_OUTPUT})
   --years N            Lookback window in years (default: ${DEFAULT_LOOKBACK_YEARS})
   --chat-db PATH       Path to chat.db (default: ${DEFAULT_CHAT_DB}). Useful for testing fixtures.
   --whatsapp-db PATH   Path to WhatsApp ChatStorage.sqlite (default: ${DEFAULT_WHATSAPP_DB}). Useful for testing fixtures.
+  --calendar-db PATH   Path to the Calendar store (default: auto-detect the macOS Calendar.sqlitedb). Useful for testing fixtures.
   --instagram-zip PATH Instagram DYI archive (.zip or unzipped folder) to include (name-keyed).
   --facebook-zip PATH  Facebook DYI archive (.zip or unzipped folder) to include (name-keyed).
   --no-contacts        Skip Contacts/AddressBook name resolution; use raw handles.
   --no-serve           Skip the LAN QR handoff; only write the CSV.
-  -h, --help           Show this help and exit.`;
+  -h, --help           Show this help and exit.
+
+Email (IMAP, headers-only) is opt-in and credential-driven. Set these environment variables to
+include it (the app-specific password is read from the environment, never a flag):
+  IMAP_HOST, IMAP_USER, IMAP_PASSWORD   required to enable Email
+  IMAP_PORT (default 993), IMAP_SECURE  (set to "false" to disable TLS)`;
 
 /** Construct the list of enabled sources. Add new sources here (e.g. new WhatsAppSource()). */
 function buildSources(args) {
@@ -48,7 +58,35 @@ function buildSources(args) {
   // WhatsApp merges into the same CSV with source="whatsapp"; skipped automatically when the
   // native WhatsApp Mac app isn't installed/synced (isAvailable() -> false).
   sources.push(new WhatsAppSource(args.whatsappDb));
+  // Calendar reads the local macOS Calendar store read-only (Full-Disk-Access-gated). Merges into
+  // the same CSV with source="calendar"; skipped automatically when the store isn't readable.
+  sources.push(new CalendarSource(args.calendarDb));
+  // Email (IMAP, headers-only) needs credentials, so it's only enabled when they're supplied. The
+  // app-specific password comes from the environment (IMAP_PASSWORD) — never a CLI flag — so it
+  // never lands in shell history or `ps` output.
+  if (args.imap && args.imap.host && args.imap.user && args.imap.password) {
+    sources.push(new IMAPSource(args.imap));
+  }
   return sources;
+}
+
+/**
+ * Read IMAP credentials from the environment. The app-specific password comes from IMAP_PASSWORD
+ * (never a CLI flag, so it stays out of shell history / process listings). Returns null when the
+ * required trio (host/user/password) isn't fully present, so Email stays disabled by default.
+ */
+function imapCredsFromEnv(env = process.env) {
+  const host = env.IMAP_HOST;
+  const user = env.IMAP_USER;
+  const password = env.IMAP_PASSWORD;
+  if (!host || !user || !password) return null;
+  return {
+    host,
+    user,
+    password,
+    port: env.IMAP_PORT ? Number(env.IMAP_PORT) : 993,
+    secure: env.IMAP_SECURE !== 'false',
+  };
 }
 
 function parseArgs(argv) {
@@ -57,11 +95,15 @@ function parseArgs(argv) {
     years: DEFAULT_LOOKBACK_YEARS,
     chatDb: DEFAULT_CHAT_DB,
     whatsappDb: DEFAULT_WHATSAPP_DB,
+    calendarDb: defaultCalendarDb(),
     instagramZip: null,
     facebookZip: null,
     noContacts: false,
     noServe: false,
     help: false,
+    // IMAP creds come from the environment (password never via argv). Enabled only when host+user+
+    // password are all present.
+    imap: imapCredsFromEnv(),
   };
   let sawOutput = false;
 
@@ -90,6 +132,12 @@ function parseArgs(argv) {
         const value = argv[++i];
         if (value === undefined) throw new Error('--whatsapp-db requires a path');
         args.whatsappDb = value;
+        break;
+      }
+      case '--calendar-db': {
+        const value = argv[++i];
+        if (value === undefined) throw new Error('--calendar-db requires a path');
+        args.calendarDb = value;
         break;
       }
       case '--instagram-zip': {
@@ -153,7 +201,9 @@ async function run(args, { log = console.log, errlog = (m) => process.stderr.wri
       continue;
     }
     anyAvailable = true;
-    const contacts = source.fetchContacts(since);
+    // Most sources are synchronous DB reads; the Email (IMAP) source is async. Awaiting a plain
+    // (non-promise) return value is a harmless no-op, so this handles both uniformly.
+    const contacts = await source.fetchContacts(since);
     log(`  - ${source.sourceName}: ${contacts.length} 1:1 handles`);
     allContacts.push(...contacts);
   }
@@ -213,6 +263,7 @@ module.exports = {
   DEFAULT_LOOKBACK_YEARS,
   FULL_DISK_ACCESS_HINT,
   buildSources,
+  imapCredsFromEnv,
   parseArgs,
   run,
   main,

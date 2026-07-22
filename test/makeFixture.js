@@ -194,6 +194,93 @@ COMMIT;
   runSqlite(dbPath, sql);
 }
 
+// Build a synthetic Calendar.sqlitedb mimicking the macOS CalendarStore schema (verified against a
+// real store). Proves: small-meeting attendee cap (2..8), solo/huge-invite exclusion, lookback
+// filtering, per-attendee co-attendance COUNT + MAX(date), Identity.address email fallback, and
+// email aggregation that merges with iMessage/Contacts by address.
+function buildCalendarDb(dbPath) {
+  const now = Date.now();
+  const at = (days) => new Date(now - days * DAY_MS);
+
+  // Identity rows (implicit rowid = insertion order 1..N). Only Erin is reached via the address
+  // fallback (her Participant.email is blank).
+  const identities = [
+    ['You', 'me@example.com'], // 1 (self)
+    ['Alice Anderson', 'alice@icloud.com'], // 2 — matches the AddressBook fixture → merges
+    ['Dana Doe', 'dana@example.com'], // 3
+    ['Erin Example', 'erin@example.com'], // 4 — Participant.email blank → address fallback
+    ['Big Boss', 'bigboss@corp.com'], // 5 — only in the huge all-hands → excluded
+    ['Old Friend', 'oldfriend@example.com'], // 6 — only in an out-of-window event → excluded
+  ];
+
+  // Events: [ROWID, startDate, summary]
+  const events = [
+    [1, at(2), '1:1 with Alice'],
+    [2, at(20), '1:1 with Alice'],
+    [3, at(40), '1:1 with Alice'],
+    [4, at(10), 'Small sync'], // self + Dana + Erin (3 attendees, within cap)
+    [5, at(3), 'All hands'], // self + 9 others (10 attendees > cap) → excluded
+    [6, at(365 * 7), 'Old 1:1'], // self + Old Friend, 7 years ago → outside lookback
+    [7, at(1), 'Focus block'], // self only (1 attendee) → excluded by cap
+  ];
+
+  // Participants: [ownerEventId, identityId (for address fallback), email, isSelf]
+  const participants = [];
+  const add = (eventId, identityId, email, isSelf = 0) =>
+    participants.push([eventId, identityId, email, isSelf]);
+
+  // Alice 1:1s (events 1-3): self + Alice each.
+  for (const e of [1, 2, 3]) {
+    add(e, 1, 'me@example.com', 1);
+    add(e, 2, 'alice@icloud.com', 0);
+  }
+  // Small sync (event 4): self + Dana (direct email) + Erin (blank email → Identity.address).
+  add(4, 1, 'me@example.com', 1);
+  add(4, 3, 'dana@example.com', 0);
+  add(4, 4, '', 0); // Erin: email blank on Participant, resolved from Identity #4
+  // All-hands (event 5): self + 9 others (10 total > MAX_ATTENDEES=8) → whole event excluded.
+  add(5, 1, 'me@example.com', 1);
+  add(5, 5, 'bigboss@corp.com', 0);
+  for (let n = 1; n <= 8; n += 1) add(5, null, `person${n}@corp.com`, 0);
+  // Old 1:1 (event 6): self + Old Friend, 7 years ago → filtered by lookback.
+  add(6, 1, 'me@example.com', 1);
+  add(6, 6, 'oldfriend@example.com', 0);
+  // Focus block (event 7): self only → excluded (needs ≥2 attendees).
+  add(7, 1, 'me@example.com', 1);
+
+  const idRows = identities
+    .map(
+      (idn, i) =>
+        `INSERT INTO Identity (ROWID, display_name, address) VALUES (${i + 1}, ${sqlStr(idn[0])}, ${sqlStr(idn[1])});`,
+    )
+    .join('\n');
+  const evRows = events
+    .map(
+      (e) =>
+        `INSERT INTO CalendarItem (ROWID, start_date, summary, entity_type) VALUES (${e[0]}, ${toMacSeconds(e[1])}, ${sqlStr(e[2])}, 2);`,
+    )
+    .join('\n');
+  let pk = 1;
+  const pRows = participants
+    .map((p) => {
+      const idField = p[1] === null || p[1] === undefined ? 'NULL' : p[1];
+      return `INSERT INTO Participant (ROWID, owner_id, identity_id, email, is_self) VALUES (${pk++}, ${p[0]}, ${idField}, ${sqlStr(p[2])}, ${p[3]});`;
+    })
+    .join('\n');
+
+  const sql = `
+CREATE TABLE Identity (ROWID INTEGER PRIMARY KEY, display_name TEXT, address TEXT, first_name TEXT, last_name TEXT);
+CREATE TABLE CalendarItem (ROWID INTEGER PRIMARY KEY, start_date REAL, summary TEXT, entity_type INTEGER);
+CREATE TABLE Participant (ROWID INTEGER PRIMARY KEY, owner_id INTEGER, identity_id INTEGER, email TEXT, is_self INTEGER);
+BEGIN;
+${idRows}
+${evRows}
+${pRows}
+COMMIT;
+`;
+  runSqlite(dbPath, sql);
+}
+
 // A tiny valid JPEG (8×8) used to give the fixture's Alice an embedded contact likeness, so the
 // photo path can be proved end-to-end (AddressBook blob → thumbnail data URI → CSV `photo` column).
 const TINY_JPEG_BASE64 =
@@ -440,6 +527,7 @@ module.exports = {
   mojibake,
   buildChatDb,
   buildWhatsAppDb,
+  buildCalendarDb,
   buildAddressbook,
   buildInstagramArchiveFiles,
   buildFacebookArchiveFiles,

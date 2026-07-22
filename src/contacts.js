@@ -277,6 +277,95 @@ class ContactResolver {
   }
 }
 
+/**
+ * Read every ZABCDRECORD in one AddressBook DB into the shared `byKey` map (contactKey -> record),
+ * collecting each contact's name, ALL phones/emails, and its embedded photo blob. Mirrors
+ * `ContactResolver._loadDb`'s reads but keeps a per-record shape suitable for EMITTING people
+ * (rather than the handle->contact lookup maps resolution needs). First writer wins per contactKey
+ * so a record already loaded from another DB isn't duplicated. Never throws for a missing row; the
+ * caller wraps the whole DB in try/catch so a locked/odd-schema DB is skipped.
+ */
+function collectAddressBookRecords(dbPath, byKey) {
+  const local = new Map(); // Z_PK -> record (this DB only)
+  const recordRows = queryDb(
+    dbPath,
+    'SELECT Z_PK, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION, ZNICKNAME, ' +
+      'ZTHUMBNAILIMAGEDATA, ZIMAGEDATA FROM ZABCDRECORD',
+  );
+  for (const r of recordRows) {
+    const name = displayName(r.ZFIRSTNAME, r.ZLASTNAME, r.ZORGANIZATION, r.ZNICKNAME);
+    if (!name) continue; // a nameless card can't become a person
+    const contactKey = `${dbPath}#${r.Z_PK}`;
+    if (byKey.has(contactKey)) {
+      local.set(r.Z_PK, byKey.get(contactKey));
+      continue;
+    }
+    const photoBlob =
+      embeddedImageBytes(r.ZTHUMBNAILIMAGEDATA) || embeddedImageBytes(r.ZIMAGEDATA) || null;
+    const record = { contactKey, name, phones: new Set(), emails: new Set(), photoBlob };
+    byKey.set(contactKey, record);
+    local.set(r.Z_PK, record);
+  }
+
+  const phoneRows = queryDb(
+    dbPath,
+    'SELECT ZOWNER, ZFULLNUMBER FROM ZABCDPHONENUMBER WHERE ZFULLNUMBER IS NOT NULL',
+  );
+  for (const r of phoneRows) {
+    const record = local.get(r.ZOWNER);
+    if (record && r.ZFULLNUMBER) record.phones.add(normalizePhone(String(r.ZFULLNUMBER)));
+  }
+
+  const emailRows = queryDb(
+    dbPath,
+    'SELECT ZOWNER, ZADDRESS FROM ZABCDEMAILADDRESS WHERE ZADDRESS IS NOT NULL',
+  );
+  for (const r of emailRows) {
+    const record = local.get(r.ZOWNER);
+    if (record && r.ZADDRESS) record.emails.add(normalizeEmail(String(r.ZADDRESS)));
+  }
+}
+
+/**
+ * Enumerate the local macOS Contacts (AddressBook) as importable people — the desktop equivalent of
+ * the phone's "Contacts" connector. Reuses the SAME AddressBook discovery + read + photo-thumbnail
+ * pipeline as the merge-time {@link ContactResolver}, but emits one `{ name, phone, email, photo }`
+ * per contact card instead of building handle lookup maps. A contact with several phones/emails
+ * contributes the first (sorted) of each, matching `mergeContacts`. Photos are the same small JPEG
+ * `data:` URIs the CSV already carries.
+ *
+ * Reading AddressBook is Full-Disk-Access-gated (like Messages); with no access it degrades to an
+ * empty list rather than throwing, so the caller can surface a "grant Full Disk Access" hint.
+ *
+ * @param {string[]|null} dbPaths Explicit DB paths (tests pass a fixture). `null` (default)
+ *   auto-discovers via addressbookDbPaths().
+ * @returns {Array<{ name: string, phone: string, email: string, photo: string }>}
+ */
+function listAddressBookPeople(dbPaths = null) {
+  const paths = dbPaths !== null ? dbPaths : addressbookDbPaths();
+  const byKey = new Map(); // contactKey -> record
+  for (const dbPath of paths) {
+    try {
+      collectAddressBookRecords(dbPath, byKey);
+    } catch {
+      // Unreadable/locked/unexpected schema: skip this DB, keep going (mirrors ContactResolver).
+    }
+  }
+  const people = [];
+  for (const record of byKey.values()) {
+    const phones = [...record.phones].sort();
+    const emails = [...record.emails].sort();
+    people.push({
+      name: record.name,
+      phone: phones.length ? phones[0] : '',
+      email: emails.length ? emails[0] : '',
+      // '' when the card has no embedded likeness; sips downscale runs lazily, once per exported card.
+      photo: contactPhotoDataUri(record) || '',
+    });
+  }
+  return people;
+}
+
 module.exports = {
   ContactResolver,
   addressbookDbPaths,
@@ -284,4 +373,5 @@ module.exports = {
   contactPhotoDataUri,
   embeddedImageBytes,
   thumbnailDataUri,
+  listAddressBookPeople,
 };

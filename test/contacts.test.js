@@ -9,8 +9,18 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
 
-const { indexContactByKey, contactPhotoDataUri } = require('../src/contacts');
+const {
+  indexContactByKey,
+  contactPhotoDataUri,
+  externalImageUuid,
+  externalImagePath,
+  readPhotoBytes,
+} = require('../src/contacts');
 
 // A tiny valid 8×8 JPEG (matches the pipeline fixture's likeness) so the sips path can turn a
 // contact's raw blob into a real data URI end-to-end. AddressBook prefixes an embedded blob with a
@@ -81,4 +91,86 @@ test('a recovered (upgraded) contact produces a real photo data URI', () => {
   const dataUri = contactPhotoDataUri(map.get('5559990000'));
 
   assert.match(dataUri, /^data:image\/jpeg;base64,/);
+});
+
+// --- 0x02 external-reference likeness (Daniel Silverstein case) --------------------------------
+// AddressBook stores some likenesses (iCloud/CardDAV, full-res) NOT inline but as a `0x02` blob that
+// references a file under the Source's .AddressBook-v22_SUPPORT/_EXTERNAL_DATA dir. The helper used
+// to drop these (only 0x01 inline was read), so the photo showed in Messages but not on desktop.
+
+// Real AddressBook UUID shape; the blob is 0x02 + ASCII UUID + NUL terminator (matches on-disk).
+const EXT_UUID = 'B1636650-CB59-4E19-B04F-AF279CA8AEF6';
+const externalBlob = (uuid) =>
+  Buffer.concat([Buffer.from([0x02]), Buffer.from(uuid, 'ascii'), Buffer.from([0x00])]);
+
+test('externalImageUuid parses the NUL-terminated UUID from a 0x02 blob', () => {
+  const uuid = externalImageUuid(externalBlob(EXT_UUID));
+
+  assert.equal(uuid, EXT_UUID);
+});
+
+test('externalImageUuid returns null for inline (0x01), empty, or non-external blobs', () => {
+  assert.equal(externalImageUuid(Buffer.from([0x01, 0xff, 0xd8, 0xff])), null);
+  assert.equal(externalImageUuid(Buffer.from([0x02])), null); // tag only, no uuid
+  assert.equal(externalImageUuid(null), null);
+});
+
+test('externalImageUuid rejects a malformed ref that could inject path traversal', () => {
+  const evil = Buffer.concat([Buffer.from([0x02]), Buffer.from('../../etc/passwd', 'ascii')]);
+
+  assert.equal(externalImageUuid(evil), null);
+});
+
+test('externalImagePath resolves a 0x02 blob to the on-disk _EXTERNAL_DATA file, else null', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dunbar-ab-ext-'));
+  try {
+    const dbPath = path.join(root, 'AddressBook-v22.abcddb'); // need not exist; only its dir is used
+    const extDir = path.join(root, '.AddressBook-v22_SUPPORT', '_EXTERNAL_DATA');
+    fs.mkdirSync(extDir, { recursive: true });
+    fs.writeFileSync(path.join(extDir, EXT_UUID), Buffer.from(TINY_JPEG_BASE64, 'base64'));
+
+    const resolved = externalImagePath(externalBlob(EXT_UUID), dbPath);
+    const missing = externalImagePath(externalBlob('00000000-0000-0000-0000-000000000000'), dbPath);
+
+    assert.equal(resolved, path.join(extDir, EXT_UUID));
+    assert.equal(missing, null); // referenced file absent → null (loader falls through)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('readPhotoBytes returns inline Buffers as-is and reads external file paths', () => {
+  const inline = Buffer.from(TINY_JPEG_BASE64, 'base64');
+  assert.equal(readPhotoBytes(inline), inline);
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dunbar-ab-read-'));
+  try {
+    const file = path.join(root, crypto.randomBytes(6).toString('hex') + '.img');
+    fs.writeFileSync(file, inline);
+
+    const fromPath = readPhotoBytes(file);
+
+    assert.ok(Buffer.isBuffer(fromPath) && fromPath.equals(inline));
+    assert.equal(readPhotoBytes(path.join(root, 'does-not-exist')), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a contact with a 0x02 external-reference likeness produces a real photo data URI end-to-end', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dunbar-ab-e2e-'));
+  try {
+    const dbPath = path.join(root, 'AddressBook-v22.abcddb');
+    const extDir = path.join(root, '.AddressBook-v22_SUPPORT', '_EXTERNAL_DATA');
+    fs.mkdirSync(extDir, { recursive: true });
+    fs.writeFileSync(path.join(extDir, EXT_UUID), Buffer.from(TINY_JPEG_BASE64, 'base64'));
+
+    // Mirrors the loader: inline absent → external path becomes the contact's photoBlob.
+    const photoBlob = externalImagePath(externalBlob(EXT_UUID), dbPath);
+    const dataUri = contactPhotoDataUri({ contactKey: 'db#7134', displayName: 'Daniel Silverstein', photoBlob });
+
+    assert.match(dataUri, /^data:image\/jpeg;base64,/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

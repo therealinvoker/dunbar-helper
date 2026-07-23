@@ -35,15 +35,68 @@ const ADDRESSBOOK_DIR = path.join(
 const PHOTO_MAX_EDGE_PX = 96;
 const PHOTO_JPEG_QUALITY = 'low';
 
+// Where AddressBook keeps externally-referenced likenesses: a file per contact under each Source's
+// `.AddressBook-v22_SUPPORT/_EXTERNAL_DATA/<uuid>` (sibling of that Source's AddressBook-v22.abcddb).
+const EXTERNAL_DATA_DIR = path.join('.AddressBook-v22_SUPPORT', '_EXTERNAL_DATA');
+
 /**
  * AddressBook stores a contact's likeness in ZABCDRECORD.ZTHUMBNAILIMAGEDATA / .ZIMAGEDATA as a
  * BLOB whose FIRST byte is a type tag: 0x01 = the embedded image bytes follow inline; 0x02 = an
- * external UUID reference (the pixels live elsewhere) which we can't read here. Return the inline
- * image bytes (tag stripped) for an embedded blob, else null.
+ * external UUID reference (the pixels live in a separate file — see {@link externalImagePath}).
+ * Return the inline image bytes (tag stripped) for an embedded (0x01) blob, else null.
  */
 function embeddedImageBytes(blob) {
   if (!blob || blob.length < 4 || blob[0] !== 0x01) return null;
   return blob.subarray(1);
+}
+
+/**
+ * Parse the external-reference UUID from a 0x02-tagged likeness blob, else null.
+ *
+ * A 0x02 blob is `0x02` followed by the ASCII UUID that names the image file (commonly NUL-
+ * terminated), e.g. `02 "B1636650-CB59-4E19-B04F-AF279CA8AEF6" 00`. Pure (no I/O) so it's trivially
+ * unit-testable. The strict UUID shape both validates the reference AND is the security guard: only
+ * hex + dashes can ever reach a filesystem path, so a malformed blob can't inject `../` traversal.
+ */
+function externalImageUuid(blob) {
+  if (!blob || blob.length < 2 || blob[0] !== 0x02) return null;
+  let end = blob.length;
+  while (end > 1 && blob[end - 1] === 0x00) end -= 1; // strip trailing NUL terminator(s)
+  const uuid = blob.toString('ascii', 1, end).trim();
+  if (!/^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/.test(uuid)) {
+    return null;
+  }
+  return uuid;
+}
+
+/**
+ * Resolve a 0x02 external-reference likeness blob to the absolute path of its image file, or null
+ * when the blob isn't an external ref or the referenced file is absent. The file lives beside the
+ * owning DB, under `<dir(dbPath)>/.AddressBook-v22_SUPPORT/_EXTERNAL_DATA/<uuid>`. Existence is
+ * checked here so the loader's fallback chain (inline → external) only keeps a path that can
+ * actually be read; the (heavier) read + sips downscale still defers to {@link contactPhotoDataUri}.
+ */
+function externalImagePath(blob, dbPath) {
+  const uuid = externalImageUuid(blob);
+  if (!uuid) return null;
+  const full = path.join(path.dirname(dbPath), EXTERNAL_DATA_DIR, uuid);
+  return fs.existsSync(full) ? full : null;
+}
+
+/**
+ * A contact's `photoBlob` is either inline JPEG bytes (Buffer, from a 0x01 card) or an absolute path
+ * to an external image file (string, from a 0x02 card). Return the raw image bytes for sips to
+ * downscale, or null. Reading a large external file (a full-res likeness can be ~1 MB) is deferred to
+ * export time (via contactPhotoDataUri) and never throws — an unreadable file yields initials.
+ */
+function readPhotoBytes(source) {
+  if (!source) return null;
+  if (Buffer.isBuffer(source)) return source;
+  try {
+    return fs.readFileSync(source);
+  } catch {
+    return null; // missing/locked/permission-denied external file → no photo
+  }
 }
 
 /**
@@ -104,7 +157,9 @@ function thumbnailDataUri(imageBytes) {
 function contactPhotoDataUri(contact) {
   if (!contact) return '';
   if (contact._photo !== undefined) return contact._photo;
-  contact._photo = thumbnailDataUri(contact.photoBlob) || '';
+  // `photoBlob` is inline bytes (0x01) or an external file path (0x02); readPhotoBytes normalizes
+  // both to raw bytes for the sips downscale, reading the external file lazily only now.
+  contact._photo = thumbnailDataUri(readPhotoBytes(contact.photoBlob)) || '';
   contact.photoBlob = null;
   return contact._photo;
 }
@@ -244,12 +299,17 @@ class ContactResolver {
     for (const r of recordRows) {
       const name = displayName(r.ZFIRSTNAME, r.ZLASTNAME, r.ZORGANIZATION, r.ZNICKNAME);
       if (!name) continue;
-      // Prefer the (smaller) thumbnail blob; fall back to the full image when the thumbnail is an
-      // external reference rather than embedded bytes. The heavy sips downscale is deferred to
-      // contactPhotoDataUri() so it runs only for exported people. `subarray` keeps only the chosen
-      // blob's buffer alive (the tag byte is stripped later).
+      // Prefer inline embedded bytes (0x01), thumbnail then full image. When BOTH are external
+      // references (0x02) — common for iCloud/CardDAV cards whose full-res likeness lives in a file
+      // (e.g. Daniel Silverstein) — fall back to the referenced file path so those photos import too
+      // (macOS Messages renders them from the same file). The heavy read + sips downscale defers to
+      // contactPhotoDataUri() so it runs only for exported people.
       const photoBlob =
-        embeddedImageBytes(r.ZTHUMBNAILIMAGEDATA) || embeddedImageBytes(r.ZIMAGEDATA) || null;
+        embeddedImageBytes(r.ZTHUMBNAILIMAGEDATA) ||
+        embeddedImageBytes(r.ZIMAGEDATA) ||
+        externalImagePath(r.ZTHUMBNAILIMAGEDATA, dbPath) ||
+        externalImagePath(r.ZIMAGEDATA, dbPath) ||
+        null;
       // contactKey is namespaced by db path so PKs from different DBs never collide.
       const contact = { contactKey: `${dbPath}#${r.Z_PK}`, displayName: name, photoBlob };
       records.set(r.Z_PK, contact);
@@ -329,7 +389,11 @@ function collectAddressBookRecords(dbPath, byKey) {
       continue;
     }
     const photoBlob =
-      embeddedImageBytes(r.ZTHUMBNAILIMAGEDATA) || embeddedImageBytes(r.ZIMAGEDATA) || null;
+      embeddedImageBytes(r.ZTHUMBNAILIMAGEDATA) ||
+      embeddedImageBytes(r.ZIMAGEDATA) ||
+      externalImagePath(r.ZTHUMBNAILIMAGEDATA, dbPath) ||
+      externalImagePath(r.ZIMAGEDATA, dbPath) ||
+      null;
     const record = { contactKey, name, phones: new Set(), emails: new Set(), photoBlob };
     byKey.set(contactKey, record);
     local.set(r.Z_PK, record);
@@ -400,6 +464,9 @@ module.exports = {
   ADDRESSBOOK_DIR,
   contactPhotoDataUri,
   embeddedImageBytes,
+  externalImageUuid,
+  externalImagePath,
+  readPhotoBytes,
   indexContactByKey,
   thumbnailDataUri,
   listAddressBookPeople,

@@ -16,14 +16,31 @@
 // here because the user owns these files (so reading a WAL database succeeds) and read-only mode
 // guarantees the file is never written.
 
+const fs = require('node:fs');
 const Database = require('better-sqlite3');
 
 // A short busy timeout so a transient lock from the live Messages app doesn't fail the read.
 const BUSY_TIMEOUT_MS = 2000;
 
+/**
+ * Resolve a source DB path to its CANONICAL absolute path, following any symlinks (realpath). macOS
+ * TCC / Full Disk Access is enforced against the resolved on-disk path, so opening the canonical
+ * path guarantees we read the exact FDA-covered file rather than a symlink that could resolve into
+ * a differently-gated location (and could otherwise be evaluated by the Sequoia "App Data" TCC
+ * service). If the file is missing (realpath throws ENOENT), fall back to the original path so the
+ * caller's `fileMustExist` still surfaces a normal "not found" error. Never throws.
+ */
+function canonicalPath(dbPath) {
+  try {
+    return fs.realpathSync(dbPath);
+  } catch {
+    return dbPath;
+  }
+}
+
 /** Open a database read-only. Caller is responsible for calling .close(). */
 function openReadonly(dbPath) {
-  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  const db = new Database(canonicalPath(dbPath), { readonly: true, fileMustExist: true });
   db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
   db.pragma('query_only = ON');
   return db;
@@ -57,4 +74,4 @@ function canRead(dbPath, probeSql) {
   }
 }
 
-module.exports = { openReadonly, queryDb, canRead };
+module.exports = { openReadonly, queryDb, canRead, canonicalPath };

@@ -105,11 +105,19 @@ function countOccurrences(haystack, needle) {
   return count;
 }
 
+// A token that carries at least one letter or number (Unicode-aware) is a real search term; a token
+// made up ENTIRELY of punctuation/symbols (a lone "+", "-", "!!!", …) is noise the user typed as a
+// separator and must be dropped, so `joel + canada` tokenizes exactly like `joel canada` rather than
+// injecting a phantom "+" content term that the conversation-level AND would then demand literally.
+const HAS_ALNUM = /[\p{L}\p{N}]/u;
+
 /**
  * Split a raw query into search TERMS: whitespace-separated, lowercased, empties dropped, and deduped
  * (preserving first-seen order). "Double-quoted phrases" are kept as a SINGLE literal term (so
- * `surf "new york"` → ['surf', 'new york']). This is the sole tokenizer for the new multi-term AND
- * semantics; both person-term detection and content matching consume its output.
+ * `surf "new york"` → ['surf', 'new york']). Punctuation-only tokens (no letter/number, e.g. a lone
+ * "+" in `joel + canada`) are dropped so they never become phantom content terms. This is the sole
+ * tokenizer for the new multi-term AND semantics; both person-term detection and content matching
+ * consume its output.
  */
 function tokenizeQuery(query) {
   if (typeof query !== 'string') return [];
@@ -119,7 +127,7 @@ function tokenizeQuery(query) {
   let m;
   while ((m = re.exec(query)) !== null) {
     const raw = (m[1] !== undefined ? m[1] : m[2]).trim().toLowerCase();
-    if (raw) terms.push(raw);
+    if (raw && HAS_ALNUM.test(raw)) terms.push(raw);
   }
   return [...new Set(terms)];
 }

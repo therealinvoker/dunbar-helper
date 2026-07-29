@@ -16,7 +16,13 @@
 // gracefully degrades to Messages-only and never errors.
 
 const { openReadonly } = require('../sqlite');
-const { macAbsoluteToDate, dateToMacSeconds } = require('../utils');
+const {
+  macAbsoluteToDate,
+  dateToMacSeconds,
+  isEmail,
+  normalizeEmail,
+  phoneMatchKey,
+} = require('../utils');
 const { decodeAttributedBody } = require('../attributedBody');
 const { buildContactIndex, resolveHandles, buildScanQuery } = require('./messagesSearch');
 const { readWhatsAppThread } = require('./whatsapp');
@@ -105,9 +111,9 @@ function windowThreadItems(items, { limit = DEFAULT_THREAD_LIMIT, aroundMessageR
 /**
  * Resolve the chat.db chat ROWID(s) for a person's Messages thread. When a `chatId` is supplied (the
  * exact chat the user clicked in search), it wins verbatim — that IS the thread to zero in on. Else
- * resolve the person's handles → the chats they participate in, PREFERRING 1:1 chats (a single
- * participant); only if the person has no 1:1 chat do we fall back to every matched chat. Never scans
- * chats the person isn't in.
+ * resolve the person's handles → EVERY chat they participate in, BOTH their 1:1 thread AND the group
+ * chats they're a member of, so the conversation section shows all of it merged. Never scans chats
+ * the person isn't in.
  *
  * @param {object} db        injected read handle (`prepare(sql).all()`)
  * @param {object|null} contact  `{ personId, name, values: string[] }`
@@ -124,41 +130,102 @@ function resolveMessagesChatIds(db, contact, chatId) {
   if (handleToPerson.size === 0) return [];
 
   const memberships = rows('SELECT chat_id AS chat_id, handle_id AS handle_id FROM chat_handle_join');
-  const participantCount = new Map();
   const matched = new Set();
   for (const m of memberships) {
-    const cid = Number(m.chat_id);
-    participantCount.set(cid, (participantCount.get(cid) || 0) + 1);
-    if (handleToPerson.has(Number(m.handle_id))) matched.add(cid);
+    if (handleToPerson.has(Number(m.handle_id))) matched.add(Number(m.chat_id));
   }
-  const oneToOne = [...matched].filter((cid) => (participantCount.get(cid) || 0) === 1);
-  return oneToOne.length > 0 ? oneToOne : [...matched];
+  return [...matched];
 }
 
 /**
- * Read ONE bounded page of a person's Messages (chat.db) thread as normalized timeline items. Reuses
- * messagesSearch.buildScanQuery (same bounded newest-first scan + `< beforeMacSeconds` cursor) and the
- * shared attributedBody decoder. Messages with no decodable text (pure attachments / tapbacks with no
- * body) are skipped — the conversation view surfaces readable text; media-only rows are a documented
- * v1 omission on the Messages side (WhatsApp media DO surface via a placeholder).
+ * PURE: build per-chat metadata for the scanned chats. A chat with more than one participant is a
+ * GROUP; groups carry their `chat.display_name` (may be null for an unnamed group). 1:1 chats are not
+ * groups and carry no name. `membershipRows` is `chat_handle_join` (participant rows); `chatRows` is
+ * `[{ rowid, display_name }]` from `chat`.
+ *
+ * @returns {Map<number, { isGroup: boolean, chatName: string|null }>}
+ */
+function buildChatMeta(membershipRows, chatRows) {
+  const participantCount = new Map();
+  for (const m of membershipRows || []) {
+    const cid = Number(m.chat_id);
+    participantCount.set(cid, (participantCount.get(cid) || 0) + 1);
+  }
+  const nameByChat = new Map();
+  for (const c of chatRows || []) nameByChat.set(Number(c.rowid), c.display_name || null);
+  const meta = new Map();
+  for (const [cid, count] of participantCount) {
+    const isGroup = count > 1;
+    meta.set(cid, { isGroup, chatName: isGroup ? nameByChat.get(cid) || null : null });
+  }
+  return meta;
+}
+
+/**
+ * PURE: map each `handle` ROWID to a human sender NAME for group attribution: the owning contact's
+ * name when the handle belongs to a known contact, else the raw handle (phone/email) as a fallback.
+ * `handleRows` is `[{ rowid, handle }]`; `contacts` is the full app contact list (for name lookup).
+ *
+ * @returns {Map<number, string>}
+ */
+function buildMessagesSenderIndex(handleRows, contacts) {
+  const index = buildContactIndex(Array.isArray(contacts) ? contacts : []);
+  const byHandleId = new Map();
+  for (const row of handleRows || []) {
+    const handle = row.handle;
+    if (!handle) continue;
+    const owner = isEmail(handle)
+      ? index.email.get(normalizeEmail(handle))
+      : index.phone.get(phoneMatchKey(handle));
+    byHandleId.set(Number(row.rowid), owner && owner.name ? owner.name : handle);
+  }
+  return byHandleId;
+}
+
+/**
+ * Read ONE bounded page of a person's Messages (chat.db) thread as normalized timeline items — their
+ * 1:1 thread AND any group chats they're in. Reuses messagesSearch.buildScanQuery (same bounded
+ * newest-first scan + `< beforeMacSeconds` cursor) and the shared attributedBody decoder. Messages
+ * with no decodable text (pure attachments / tapbacks with no body) are skipped — the conversation
+ * view surfaces readable text; media-only rows are a documented v1 omission on the Messages side
+ * (WhatsApp media DO surface via a placeholder).
+ *
+ * For group rows, `isGroup`/`chatName` come from `chatMeta` and `senderName` attributes an inbound
+ * message to its sender via `senderIndex` (null for the user's own messages and for 1:1 rows).
  *
  * @returns {{ items: object[], scanCapped: boolean }}
  */
-function readMessagesThread({ db, chatIds, cutoffMacSeconds, scanLimit = DEFAULT_THREAD_SCAN_LIMIT, beforeMacSeconds }) {
+function readMessagesThread({
+  db,
+  chatIds,
+  chatMeta,
+  senderIndex,
+  cutoffMacSeconds,
+  scanLimit = DEFAULT_THREAD_SCAN_LIMIT,
+  beforeMacSeconds,
+}) {
   if (!Array.isArray(chatIds) || chatIds.length === 0) return { items: [], scanCapped: false };
   const rows = db.prepare(buildScanQuery(chatIds, cutoffMacSeconds, scanLimit, beforeMacSeconds)).all();
   const items = [];
   for (const r of rows) {
     const text = decodeAttributedBody(r.attributed_body, r.text);
     if (text == null || text.length === 0) continue;
+    const chatId = Number(r.chat_id);
+    const meta = (chatMeta && chatMeta.get(chatId)) || { isGroup: false, chatName: null };
+    const isFromMe = !!r.is_from_me;
     items.push({
       source: 'messages',
       id: `messages:${Number(r.rowid)}`,
       messageRowId: Number(r.rowid),
       text,
-      isFromMe: !!r.is_from_me,
+      isFromMe,
       macSeconds: r.mac_seconds,
       date: macAbsoluteToDate(r.mac_seconds).toISOString(),
+      isGroup: meta.isGroup,
+      chatId,
+      chatName: meta.isGroup ? meta.chatName : null,
+      senderName:
+        meta.isGroup && !isFromMe ? (senderIndex && senderIndex.get(Number(r.handle_id))) || null : null,
     });
   }
   return { items, scanCapped: rows.length >= scanLimit };
@@ -166,7 +233,14 @@ function readMessagesThread({ db, chatIds, cutoffMacSeconds, scanLimit = DEFAULT
 
 /** The empty envelope, returned by early exits (no contact/chat, nothing to read). */
 function emptyThread(whatsappAvailable = false) {
-  return { items: [], nextCursor: null, hasMore: false, whatsappAvailable, focusId: null };
+  return {
+    items: [],
+    nextCursor: null,
+    hasMore: false,
+    whatsappAvailable,
+    whatsappGroupsAvailable: false,
+    focusId: null,
+  };
 }
 
 /**
@@ -192,6 +266,7 @@ function emptyThread(whatsappAvailable = false) {
  * @param {object}   [opts.waDb]              injected WhatsApp read handle (tests / reuse)
  * @param {boolean}  [opts.whatsappAvailable] gate WhatsApp reads (desktop passes its FDA/existence probe)
  * @param {object}   opts.contact             `{ personId, name, values: string[] }`
+ * @param {Array}    [opts.contacts]          full app contact list, for GROUP sender-name attribution
  * @param {number}   [opts.chatId]            exact clicked chat ROWID (wins over handle resolution)
  * @param {number}   [opts.aroundMessageRowId] clicked message ROWID to zero in on
  * @param {number}   [opts.aroundMacSeconds]  clicked message time — seeds the scan for deep-link
@@ -201,7 +276,7 @@ function emptyThread(whatsappAvailable = false) {
  * @param {number}   [opts.scanLimit]         per-source scan cap override
  * @param {Date}     [opts.now]               clock injection for the lookback cutoff
  * @returns {{ items: object[], nextCursor: number|null, hasMore: boolean,
- *            whatsappAvailable: boolean, focusId: string|null }}
+ *            whatsappAvailable: boolean, whatsappGroupsAvailable: boolean, focusId: string|null }}
  */
 function getCombinedThread(opts) {
   const {
@@ -211,6 +286,7 @@ function getCombinedThread(opts) {
     waDb: injectedWaDb,
     whatsappAvailable = injectedWaDb != null || whatsappDbPath != null,
     contact,
+    contacts,
     chatId,
     aroundMessageRowId,
     aroundMacSeconds,
@@ -239,9 +315,26 @@ function getCombinedThread(opts) {
   let ownsWaDb = false;
   try {
     const chatIds = resolveMessagesChatIds(db, contact, chatId);
+
+    // Per-chat metadata (group flag + name) and a handle→sender-name index, so GROUP rows can be
+    // labeled with who sent them and which group they belong to. Only read when there are chats.
+    let chatMeta = new Map();
+    let senderIndex = new Map();
+    if (chatIds.length > 0) {
+      const rows = (sql) => db.prepare(sql).all();
+      const membershipRows = rows('SELECT chat_id AS chat_id, handle_id AS handle_id FROM chat_handle_join');
+      const chatRows = rows('SELECT ROWID AS rowid, display_name AS display_name FROM chat');
+      chatMeta = buildChatMeta(membershipRows, chatRows);
+      const handleRows = rows('SELECT ROWID AS rowid, id AS handle FROM handle');
+      const nameContacts = Array.isArray(contacts) && contacts.length > 0 ? contacts : [contact].filter(Boolean);
+      senderIndex = buildMessagesSenderIndex(handleRows, nameContacts);
+    }
+
     const { items: messagesItems, scanCapped: messagesCapped } = readMessagesThread({
       db,
       chatIds,
+      chatMeta,
+      senderIndex,
       cutoffMacSeconds: cutoff,
       scanLimit,
       beforeMacSeconds: cursor,
@@ -252,6 +345,7 @@ function getCombinedThread(opts) {
     let whatsappItems = [];
     let whatsappCapped = false;
     let waOk = false;
+    let waGroupsOk = false;
     if (whatsappAvailable && contact) {
       try {
         if (!waDb && whatsappDbPath) {
@@ -268,6 +362,7 @@ function getCombinedThread(opts) {
           });
           whatsappItems = wa.items;
           whatsappCapped = wa.scanCapped;
+          waGroupsOk = wa.groupsAvailable !== false;
           waOk = true;
         }
       } catch {
@@ -275,6 +370,7 @@ function getCombinedThread(opts) {
         whatsappItems = [];
         whatsappCapped = false;
         waOk = false;
+        waGroupsOk = false;
       }
     }
 
@@ -291,7 +387,14 @@ function getCombinedThread(opts) {
     const hasMore = hasOlder || messagesCapped || whatsappCapped;
     const nextCursor = hasMore && page.length > 0 ? page[0].macSeconds : null;
 
-    return { items: page, nextCursor, hasMore, whatsappAvailable: waOk, focusId };
+    return {
+      items: page,
+      nextCursor,
+      hasMore,
+      whatsappAvailable: waOk,
+      whatsappGroupsAvailable: waOk && waGroupsOk,
+      focusId,
+    };
   } finally {
     if (ownsDb && typeof db.close === 'function') db.close();
     if (ownsWaDb && waDb && typeof waDb.close === 'function') waDb.close();
@@ -303,6 +406,8 @@ module.exports = {
   mergeThreadItems,
   windowThreadItems,
   resolveMessagesChatIds,
+  buildChatMeta,
+  buildMessagesSenderIndex,
   readMessagesThread,
   DEFAULT_THREAD_LOOKBACK_DAYS,
   DEFAULT_THREAD_SCAN_LIMIT,

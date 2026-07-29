@@ -304,22 +304,37 @@ test('tokenizeQuery drops punctuation-only tokens so "joel + canada" == "joel ca
   assert.deepEqual(tokenizeQuery('+1 c++'), ['+1', 'c++']);
 });
 
-test('contactNameMatchesTerm matches on full-name substring and first-name token prefix', () => {
-  assert.equal(contactNameMatchesTerm('Joel Ramirez', 'joel'), true);
-  assert.equal(contactNameMatchesTerm('Joel Ramirez', 'ram'), true); // last-name token prefix
+test('contactNameMatchesTerm matches ONLY the first (given-name) token, by equality or prefix', () => {
+  assert.equal(contactNameMatchesTerm('Joel Ramirez', 'joel'), true); // first token equals
+  assert.equal(contactNameMatchesTerm('Joel Ramirez', 'jo'), true); // prefix of the first token
+  // A trailing token is NO LONGER a match — this is what wrongly consumed content words before.
+  assert.equal(contactNameMatchesTerm('Joel Ramirez', 'ram'), false); // last-name token, not first
   assert.equal(contactNameMatchesTerm('Joel Ramirez', 'surf'), false);
+  // Regression: an org whose TRAILING token is "canada" must NOT be named by the content word.
+  assert.equal(contactNameMatchesTerm('LEATT Canada', 'canada'), false);
+  assert.equal(contactNameMatchesTerm('Air Canada Bat Phone', 'canada'), false);
+  assert.equal(contactNameMatchesTerm('LEATT Canada', 'leatt'), true); // its own first token still matches
 });
 
 test('detectPersonTerms partitions person vs content terms and collects the person scope', () => {
   const contacts = [
     { personId: 'p-joel', name: 'Joel Ramirez', values: [] },
     { personId: 'p-kate', name: 'Kate Winters', values: [] },
+    // Orgs whose trailing token is "canada" — the exact contacts that used to mis-classify "canada".
+    { personId: 'p-leatt', name: 'LEATT Canada', values: [] },
+    { personId: 'p-air', name: 'Air Canada Bat Phone', values: [] },
   ];
 
   const joelSurf = detectPersonTerms(['joel', 'surf'], contacts);
   assert.deepEqual(joelSurf.personTerms, ['joel']);
   assert.deepEqual(joelSurf.contentTerms, ['surf']);
   assert.deepEqual([...joelSurf.personScopeIds], ['p-joel']);
+
+  // "canada" is CONTENT even though "LEATT Canada" / "Air Canada Bat Phone" exist (first token ≠ canada).
+  const joelCanada = detectPersonTerms(['joel', 'canada'], contacts);
+  assert.deepEqual(joelCanada.personTerms, ['joel']);
+  assert.deepEqual(joelCanada.contentTerms, ['canada']);
+  assert.deepEqual([...joelCanada.personScopeIds], ['p-joel']);
 
   const canadaSurf = detectPersonTerms(['canada', 'surf'], contacts);
   assert.deepEqual(canadaSurf.personTerms, []);
@@ -543,4 +558,82 @@ test('searchMessages treats "joel + canada" (literal +) exactly like "joel canad
     withPlus.hits.map((h) => h.messageRowId),
     withoutPlus.hits.map((h) => h.messageRowId),
   );
+});
+
+// --- REGRESSION: "joel canada" with a contact literally named "…Canada" present -------------------
+// The reported bug: the user has orgs named "LEATT Canada" / "Air Canada Bat Phone", so the old
+// substring/any-token classifier consumed "canada" as a PERSON term, emptied contentTerms, and took
+// the person-only HEAD-snippet path — dumping ALL of Joel's recent lines (canada or not). With the
+// first-token rule, "canada" stays CONTENT, so ONLY message lines that actually contain "canada"
+// surface. Joel has canada + non-canada lines; the canada org has its OWN chat that must stay out of
+// scope (query scopes to the person "joel", not the org).
+const RG_CONTACTS = [
+  { personId: 'p-joel', name: 'Joel Ramirez', values: ['+16045551000'] },
+  { personId: 'p-leatt', name: 'LEATT Canada', values: ['+16045559999'] },
+];
+
+const RG_HANDLE_ROWS = [
+  { rowid: 1, handle: '+16045551000' }, // Joel
+  { rowid: 2, handle: '+16045559999' }, // LEATT Canada org
+];
+
+const RG_MEMBERSHIP_ROWS = [
+  { chat_id: 100, handle_id: 1 }, // Joel 1:1
+  { chat_id: 300, handle_id: 2 }, // LEATT Canada 1:1
+];
+
+const RG_CHAT_ROWS = [
+  { rowid: 100, display_name: null },
+  { rowid: 300, display_name: null },
+];
+
+const RG_MESSAGE_ROWS = [
+  // Joel: one canada line, several non-canada lines that the buggy head-snippet path would leak.
+  { chat_id: 100, rowid: 10, text: 'our trip to Canada was unreal', attributed_body: null, handle_id: 1, is_from_me: 0, mac_seconds: 900 },
+  { chat_id: 100, rowid: 11, text: 'lets grab coffee soon', attributed_body: null, handle_id: 1, is_from_me: 0, mac_seconds: 890 },
+  { chat_id: 100, rowid: 12, text: 'happy birthday!', attributed_body: null, handle_id: 1, is_from_me: 0, mac_seconds: 880 },
+  // LEATT Canada org chat — mentions canada, but is OUT of the "joel" person scope entirely.
+  { chat_id: 300, rowid: 30, text: 'Your LEATT Canada order shipped', attributed_body: null, handle_id: 2, is_from_me: 0, mac_seconds: 870 },
+];
+
+function makeCanadaOrgDb() {
+  return {
+    prepare(sql) {
+      return {
+        all() {
+          if (sql.includes('chat_message_join')) {
+            const m = sql.match(/IN \(([^)]+)\)/);
+            const allowed = new Set((m ? m[1].split(',') : []).map((s) => Number(s.trim())));
+            const before = sql.match(/<\s*(\d+)/);
+            const limit = sql.match(/LIMIT\s+(\d+)/);
+            let rows = RG_MESSAGE_ROWS.filter((row) => allowed.has(row.chat_id));
+            if (before) rows = rows.filter((row) => row.mac_seconds < Number(before[1]));
+            rows = rows.sort((a, b) => b.mac_seconds - a.mac_seconds);
+            if (limit) rows = rows.slice(0, Number(limit[1]));
+            return rows;
+          }
+          if (sql.includes('chat_handle_join')) return RG_MEMBERSHIP_ROWS;
+          if (sql.includes('FROM handle')) return RG_HANDLE_ROWS;
+          if (sql.includes('FROM chat')) return RG_CHAT_ROWS;
+          return [];
+        },
+      };
+    },
+  };
+}
+
+test('searchMessages "joel canada" returns ONLY canada lines even when a "…Canada" contact exists (the reported bug)', () => {
+  const { hits } = searchMessages({ db: makeCanadaOrgDb(), query: 'joel canada', contacts: RG_CONTACTS });
+
+  // ONLY Joel's canada-bearing line surfaces — NOT the buggy head-snippet dump of every Joel line.
+  assert.deepEqual(hits.map((h) => h.messageRowId), [10]);
+  assert.ok(hits.every((h) => h.personId === 'p-joel'));
+  // Every returned hit's text actually contains "canada" (content filter was applied, not skipped).
+  assert.ok(hits.every((h) => h.snippet && h.snippet.toLowerCase().includes('canada')));
+  // Joel's non-canada lines (coffee, birthday) are dropped — proves the head-snippet path is NOT taken.
+  assert.ok(!hits.some((h) => h.messageRowId === 11 || h.messageRowId === 12));
+  // The LEATT Canada ORG chat is out of the "joel" person scope, so it never appears.
+  assert.ok(!hits.some((h) => h.messageRowId === 30));
+  // matchCount reflects a real content hit (not the zero of a person-only head snippet).
+  assert.equal(hits[0].matchCount, 1);
 });

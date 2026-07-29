@@ -133,14 +133,18 @@ function tokenizeQuery(query) {
 }
 
 /**
- * True when `term` names the contact `name`: a case-insensitive substring of the full name, or the
- * prefix of any name token (so "joel" matches "Joel Ramirez" and "ram" matches its last name).
+ * True when `term` names the contact `name` by its FIRST (given-name) token ONLY: the first
+ * whitespace-delimited token of the lowercased name EQUALS `term` or STARTS WITH it (so "joel" and
+ * "jo" both match "Joel Ramirez"). We deliberately do NOT match on a full-name substring, nor on any
+ * trailing token — otherwise a content word like "canada" would be wrongly consumed as a PERSON term
+ * merely because a contact is named "LEATT Canada" / "Mons Royale Canada" / "Air Canada Bat Phone",
+ * suppressing the content filter and returning every recent message instead of only "canada" lines.
  */
 function contactNameMatchesTerm(name, term) {
   if (typeof name !== 'string' || !term) return false;
-  const n = name.toLowerCase();
-  if (n.includes(term)) return true;
-  return n.split(/\s+/).some((tok) => tok.startsWith(term));
+  const firstToken = name.trim().toLowerCase().split(/\s+/)[0];
+  if (!firstToken) return false;
+  return firstToken === term || firstToken.startsWith(term);
 }
 
 /**
@@ -148,10 +152,12 @@ function contactNameMatchesTerm(name, term) {
  * (everything else — must appear in message bodies), and collect the `personScopeIds` of every
  * contact any person term named.
  *
- * Edge case (documented): a term that matches BOTH a contact name AND could appear as content is
- * treated as a PERSON term (person-match wins) and is therefore CONSUMED as scope — it is NOT also
- * required in message content. This mirrors the intent that "joel" scopes to the person Joel rather
- * than demanding the literal word "joel" inside messages.
+ * Edge case (documented): a term that matches a contact's FIRST (given-name) token — see
+ * `contactNameMatchesTerm` — is treated as a PERSON term (person-match wins) and is therefore
+ * CONSUMED as scope, NOT also required in message content. This mirrors the intent that "joel" scopes
+ * to the person Joel rather than demanding the literal word "joel" inside messages. Because matching
+ * is restricted to the FIRST name token, a content word like "canada" stays a CONTENT term even when
+ * contacts named "LEATT Canada" / "Air Canada Bat Phone" exist (their first token is not "canada").
  *
  * @returns {{ personTerms: string[], contentTerms: string[], personScopeIds: Set }}
  */

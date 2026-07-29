@@ -87,7 +87,17 @@ function makeFakeDb() {
           if (sql.includes('chat_message_join')) {
             const m = sql.match(/IN \(([^)]+)\)/);
             const allowed = new Set((m ? m[1].split(',') : []).map((s) => Number(s.trim())));
-            return MESSAGE_ROWS.filter((row) => allowed.has(row.chat_id));
+            // Honor the SQL the reader actually builds so paging is exercised end to end: the exclusive
+            // recency cursor (`... < N` — the only `<` in the query), newest-first ordering, and the
+            // per-page `LIMIT`. The `< N` cursor sits on the mac-seconds CASE expr (which itself only
+            // uses `>`), so matching `< (digits)` targets the cursor bound unambiguously.
+            const before = sql.match(/<\s*(\d+)/);
+            const limit = sql.match(/LIMIT\s+(\d+)/);
+            let rows = MESSAGE_ROWS.filter((row) => allowed.has(row.chat_id));
+            if (before) rows = rows.filter((row) => row.mac_seconds < Number(before[1]));
+            rows = rows.sort((a, b) => b.mac_seconds - a.mac_seconds);
+            if (limit) rows = rows.slice(0, Number(limit[1]));
+            return rows;
           }
           if (sql.includes('chat_handle_join')) return MEMBERSHIP_ROWS;
           if (sql.includes('FROM handle')) return HANDLE_ROWS;
@@ -150,44 +160,123 @@ test('buildScanQuery inlines the chat id list and the lookback cutoff', () => {
   assert.ok(sql.includes('IN (100,200)'));
   assert.ok(sql.includes('>= 12345'));
   assert.ok(sql.includes('LIMIT 500'));
+  // No cursor passed → no exclusive upper bound clause.
+  assert.ok(!sql.includes('<'));
+});
+
+test('buildScanQuery adds an exclusive older-than upper bound when a cursor is passed', () => {
+  const sql = buildScanQuery([100], 12345, 500, 700);
+
+  // The recency cursor becomes an exclusive `< 700` bound on the same date expression as the floor.
+  assert.ok(sql.includes('< 700'));
+  // A non-finite cursor is ignored (first-page semantics preserved).
+  assert.ok(!buildScanQuery([100], 12345, 500, undefined).includes('<'));
+  assert.ok(!buildScanQuery([100], 12345, 500, NaN).includes('<'));
 });
 
 test('searchMessages returns ranked, attributed, contact-scoped hits (incl. group + decoded body)', () => {
-  const results = searchMessages({ db: makeFakeDb(), query: 'coffee', contacts: CONTACTS });
+  const { hits } = searchMessages({ db: makeFakeDb(), query: 'coffee', contacts: CONTACTS });
 
   // Ordered by recency: msg11 (710, decoded body) → msg10 (700) → msg12 (500) → msg13 (400).
-  assert.deepEqual(results.map((r) => r.messageRowId), [11, 10, 12, 13]);
+  assert.deepEqual(hits.map((r) => r.messageRowId), [11, 10, 12, 13]);
 
-  const sentByMe = results.find((r) => r.messageRowId === 11);
+  const sentByMe = hits.find((r) => r.messageRowId === 11);
   assert.equal(sentByMe.personId, 'p-alice'); // attributed to the 1:1 partner
   assert.equal(sentByMe.isGroup, false);
   assert.ok(sentByMe.snippet.toLowerCase().includes('coffee')); // proves attributedBody decode path
 
-  const fromAlice = results.find((r) => r.messageRowId === 10);
+  const fromAlice = hits.find((r) => r.messageRowId === 10);
   assert.equal(fromAlice.personName, 'Alice');
   assert.equal(fromAlice.chatName, null);
 
-  const groupFromBob = results.find((r) => r.messageRowId === 12);
+  const groupFromBob = hits.find((r) => r.messageRowId === 12);
   assert.equal(groupFromBob.personId, 'p-bob');
   assert.equal(groupFromBob.isGroup, true);
   assert.equal(groupFromBob.chatName, 'Weekend Trip');
 
-  const groupFromStranger = results.find((r) => r.messageRowId === 13);
+  const groupFromStranger = hits.find((r) => r.messageRowId === 13);
   assert.equal(groupFromStranger.personId, 'p-bob'); // non-contact sender → first matched participant
 
   // Chat 300 (all non-contacts) is never scanned even though it contains the term.
-  assert.ok(!results.some((r) => r.messageRowId === 14));
+  assert.ok(!hits.some((r) => r.messageRowId === 14));
 });
 
-test('searchMessages returns [] for an empty query or no contacts', () => {
-  assert.deepEqual(searchMessages({ db: makeFakeDb(), query: '   ', contacts: CONTACTS }), []);
-  assert.deepEqual(searchMessages({ db: makeFakeDb(), query: 'coffee', contacts: [] }), []);
+test('searchMessages returns an empty page for an empty query or no contacts', () => {
+  assert.deepEqual(searchMessages({ db: makeFakeDb(), query: '   ', contacts: CONTACTS }), {
+    hits: [],
+    nextCursor: null,
+    hasMore: false,
+  });
+  assert.deepEqual(searchMessages({ db: makeFakeDb(), query: 'coffee', contacts: [] }), {
+    hits: [],
+    nextCursor: null,
+    hasMore: false,
+  });
 });
 
-test('searchMessages returns [] when no handle resolves to a known contact', () => {
+test('searchMessages returns an empty page when no handle resolves to a known contact', () => {
   const strangers = [{ personId: 'p-x', name: 'X', values: ['+14168889999'] }];
 
-  const results = searchMessages({ db: makeFakeDb(), query: 'coffee', contacts: strangers });
+  const result = searchMessages({ db: makeFakeDb(), query: 'coffee', contacts: strangers });
 
-  assert.deepEqual(results, []);
+  assert.deepEqual(result, { hits: [], nextCursor: null, hasMore: false });
+});
+
+// --- cursor paging ---------------------------------------------------------------------------------
+
+test('searchMessages reports no more pages when the scan is not capped and all matches fit', () => {
+  // The fake db returns 4 matching messages; with a generous scanLimit the whole window is scanned and
+  // every match fits in one page → exhausted (hasMore:false, nextCursor:null).
+  const { hits, nextCursor, hasMore } = searchMessages({
+    db: makeFakeDb(),
+    query: 'coffee',
+    contacts: CONTACTS,
+  });
+
+  assert.equal(hits.length, 4);
+  assert.equal(hasMore, false);
+  assert.equal(nextCursor, null);
+});
+
+test('searchMessages pages by result limit, exposing the oldest-hit cursor and hasMore', () => {
+  // limit:2 forces a first page of the two newest hits (msg11@710, msg10@700). Two more matches remain
+  // in the scanned window (msg12@500, msg13@400) → hasMore:true, cursor at the oldest returned (700).
+  const page1 = searchMessages({ db: makeFakeDb(), query: 'coffee', contacts: CONTACTS, limit: 2 });
+
+  assert.deepEqual(page1.hits.map((h) => h.messageRowId), [11, 10]);
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.nextCursor, 700);
+});
+
+test('searchMessages fetches the OLDER page via beforeMacSeconds (strictly older than the cursor)', () => {
+  // Feeding the previous page's cursor back as beforeMacSeconds returns only strictly-older matches
+  // (msg12@500, msg13@400). No more remain after them → hasMore:false.
+  const page2 = searchMessages({
+    db: makeFakeDb(),
+    query: 'coffee',
+    contacts: CONTACTS,
+    limit: 2,
+    beforeMacSeconds: 700,
+  });
+
+  assert.deepEqual(page2.hits.map((h) => h.messageRowId), [12, 13]);
+  assert.equal(page2.hasMore, false);
+  assert.equal(page2.nextCursor, null);
+  // The cursor is exclusive: the boundary message (msg10@700) is never re-returned.
+  assert.ok(!page2.hits.some((h) => h.messageRowId === 10));
+});
+
+test('searchMessages flags hasMore when the bounded scan fills its scanLimit', () => {
+  // scanLimit:1 caps the scan at a single candidate (the newest, msg11@710) — older candidates remain
+  // unexamined → hasMore:true even though the one match fit, with the cursor at that hit to page on.
+  const { hits, nextCursor, hasMore } = searchMessages({
+    db: makeFakeDb(),
+    query: 'coffee',
+    contacts: CONTACTS,
+    scanLimit: 1,
+  });
+
+  assert.deepEqual(hits.map((h) => h.messageRowId), [11]);
+  assert.equal(hasMore, true);
+  assert.equal(nextCursor, 710);
 });

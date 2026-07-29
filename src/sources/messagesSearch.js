@@ -41,8 +41,8 @@ const { decodeAttributedBody } = require('../attributedBody');
 
 // Bounded-scan defaults; all overridable via opts.
 const DEFAULT_LOOKBACK_DAYS = 1825; // ~5 years
-const DEFAULT_SCAN_LIMIT = 5000; // max messages examined per search
-const DEFAULT_RESULT_LIMIT = 50; // max snippets returned
+const DEFAULT_SCAN_LIMIT = 5000; // max messages examined PER PAGE (keeps every page responsive)
+const DEFAULT_RESULT_LIMIT = 50; // max snippets returned per page
 const SNIPPET_RADIUS = 40; // chars of context on each side of the match
 
 /**
@@ -131,10 +131,23 @@ function rankHits(hits) {
   });
 }
 
-/** Build the bounded message-scan SQL for a set of chat ROWIDs (numeric, caller-controlled). */
-function buildScanQuery(chatIds, cutoffMacSeconds, scanLimit) {
+/**
+ * Build the bounded message-scan SQL for a set of chat ROWIDs (numeric, caller-controlled).
+ *
+ * Scans newest-first within the lookback floor (`>= cutoffMacSeconds`), capped at `scanLimit`
+ * candidate messages so every page stays responsive. When a recency cursor `beforeMacSeconds` is
+ * supplied (a finite number), the scan is further bounded to messages STRICTLY OLDER than the cursor
+ * (`< beforeMacSeconds`) — this is how the caller pages deeper: pass the previous page's oldest hit
+ * `macSeconds` back as the next `beforeMacSeconds`. The bound is EXCLUSIVE, so the boundary message
+ * is never returned twice (note: because `mac_seconds` is whole-second granularity, distinct messages
+ * sharing the cursor's exact second are not re-scanned on the next page — an accepted recall trade-off
+ * for a simple, duplicate-free cursor).
+ */
+function buildScanQuery(chatIds, cutoffMacSeconds, scanLimit, beforeMacSeconds) {
   const dateSecs = macDateSecondsExpr('m.date');
   const idList = chatIds.join(',');
+  const cursorClause =
+    Number.isFinite(beforeMacSeconds) ? `\n  AND ${dateSecs} < ${beforeMacSeconds}` : '';
   return `
 SELECT
     cmj.chat_id            AS chat_id,
@@ -147,27 +160,43 @@ SELECT
 FROM chat_message_join cmj
 JOIN message m ON m.ROWID = cmj.message_id
 WHERE cmj.chat_id IN (${idList})
-  AND ${dateSecs} >= ${cutoffMacSeconds}
+  AND ${dateSecs} >= ${cutoffMacSeconds}${cursorClause}
 ORDER BY mac_seconds DESC
 LIMIT ${scanLimit}
 `;
 }
 
+/** The empty pagination envelope, returned by every early exit (no query/contacts/matches). */
+function emptyPage() {
+  return { hits: [], nextCursor: null, hasMore: false };
+}
+
 /**
- * Search message CONTENT for `query`, scoped to `contacts`, returning ranked snippet hits.
+ * Search message CONTENT for `query`, scoped to `contacts`, returning ONE ranked, bounded PAGE of
+ * snippet hits plus a recency cursor for fetching older pages (lazy loading / infinite scroll).
+ *
+ * Paging model: hits are ranked newest-first (recency, then in-message match count). Each call scans
+ * up to `scanLimit` candidate messages — the newest ones older than the `beforeMacSeconds` cursor and
+ * within the lookback floor — and returns up to `limit` ranked matches. To fetch the next (older)
+ * page, pass the returned `nextCursor` back as `beforeMacSeconds`. `hasMore` is true when the page did
+ * not exhaust the recall: either the bounded scan filled its `scanLimit` (older candidates may remain)
+ * or more matches were found in the scanned window than the `limit` returned.
  *
  * @param {object}   opts
- * @param {string}   [opts.dbPath]        path to chat.db (used when no `db` is injected)
- * @param {object}   [opts.db]            an injected read handle exposing `prepare(sql).all()`
- *                                        (for testing / reuse); when omitted we open `dbPath`
- *                                        read-only and close it when done
- * @param {string}   opts.query           the search term (case-insensitive substring)
- * @param {Array}    opts.contacts        `[{ personId, name, values: string[] }]`
- * @param {number}   [opts.lookbackDays]  scan window in days (default ~5y)
- * @param {number}   [opts.scanLimit]     max messages examined (default 5000)
- * @param {number}   [opts.limit]         max snippets returned (default 50)
- * @param {Date}     [opts.now]           clock injection for the lookback cutoff (default new Date())
- * @returns {Array<object>} ranked hits; [] when the query/contacts are empty or nothing matches
+ * @param {string}   [opts.dbPath]           path to chat.db (used when no `db` is injected)
+ * @param {object}   [opts.db]               an injected read handle exposing `prepare(sql).all()`
+ *                                           (for testing / reuse); when omitted we open `dbPath`
+ *                                           read-only and close it when done
+ * @param {string}   opts.query              the search term (case-insensitive substring)
+ * @param {Array}    opts.contacts           `[{ personId, name, values: string[] }]`
+ * @param {number}   [opts.lookbackDays]     scan window in days (default ~5y)
+ * @param {number}   [opts.scanLimit]        max messages examined per page (default 5000)
+ * @param {number}   [opts.limit]            max snippets returned per page (default 50)
+ * @param {number}   [opts.beforeMacSeconds] recency cursor — only scan/return messages strictly OLDER
+ *                                           than this mac-seconds value (omit for the first page)
+ * @param {Date}     [opts.now]              clock injection for the lookback cutoff (default new Date())
+ * @returns {{ hits: object[], nextCursor: number|null, hasMore: boolean }} one ranked page + cursor;
+ *          an empty page when the query/contacts are empty or nothing matches
  */
 function searchMessages(opts) {
   const {
@@ -178,14 +207,15 @@ function searchMessages(opts) {
     lookbackDays = DEFAULT_LOOKBACK_DAYS,
     scanLimit = DEFAULT_SCAN_LIMIT,
     limit = DEFAULT_RESULT_LIMIT,
+    beforeMacSeconds,
     now = new Date(),
   } = opts || {};
 
   const trimmed = typeof query === 'string' ? query.trim() : '';
-  if (!trimmed || !Array.isArray(contacts) || contacts.length === 0) return [];
+  if (!trimmed || !Array.isArray(contacts) || contacts.length === 0) return emptyPage();
 
   const index = buildContactIndex(contacts);
-  if (index.phone.size === 0 && index.email.size === 0) return [];
+  if (index.phone.size === 0 && index.email.size === 0) return emptyPage();
 
   const db = injectedDb || openReadonly(dbPath);
   const ownsDb = !injectedDb;
@@ -193,7 +223,7 @@ function searchMessages(opts) {
     const rows = (sql) => db.prepare(sql).all();
 
     const handleToPerson = resolveHandles(rows('SELECT ROWID AS rowid, id AS handle FROM handle'), index);
-    if (handleToPerson.size === 0) return [];
+    if (handleToPerson.size === 0) return emptyPage();
 
     // Chats each matched handle participates in, with participant counts (group detection) and names.
     const memberships = rows('SELECT chat_id AS chat_id, handle_id AS handle_id FROM chat_handle_join');
@@ -210,7 +240,7 @@ function searchMessages(opts) {
       }
     }
     const chatIds = [...matchedParticipants.keys()];
-    if (chatIds.length === 0) return [];
+    if (chatIds.length === 0) return emptyPage();
 
     const displayName = new Map();
     for (const c of rows('SELECT ROWID AS rowid, display_name AS display_name FROM chat')) {
@@ -218,7 +248,8 @@ function searchMessages(opts) {
     }
 
     const cutoff = dateToMacSeconds(new Date(now.getTime() - lookbackDays * 86_400_000));
-    const messages = rows(buildScanQuery(chatIds, cutoff, scanLimit));
+    const cursor = Number.isFinite(beforeMacSeconds) ? beforeMacSeconds : undefined;
+    const messages = rows(buildScanQuery(chatIds, cutoff, scanLimit, cursor));
 
     const hits = [];
     for (const msg of messages) {
@@ -252,7 +283,28 @@ function searchMessages(opts) {
       });
     }
 
-    return rankHits(hits).slice(0, limit);
+    // Rank the whole scanned window, then slice to one page. `hasMore` is honest about deeper recall:
+    //  - the bounded scan FILLED its `scanLimit`, so older candidates may remain unexamined; or
+    //  - the scanned window yielded MORE matches than this page returned (the remainder pages next).
+    // The cursor to continue from is the oldest hit RETURNED (its `macSeconds`). If the window was
+    // capped but produced no hits at all, we still advance — using the oldest CANDIDATE scanned — so
+    // paging never stalls on a dense run of non-matching messages.
+    const ranked = rankHits(hits);
+    const page = ranked.slice(0, limit);
+    const scanCapped = messages.length >= scanLimit;
+    const moreInWindow = ranked.length > page.length;
+    const hasMore = scanCapped || moreInWindow;
+
+    let nextCursor = null;
+    if (hasMore) {
+      if (page.length > 0) {
+        nextCursor = page[page.length - 1].macSeconds;
+      } else if (messages.length > 0) {
+        nextCursor = messages[messages.length - 1].mac_seconds;
+      }
+    }
+
+    return { hits: page, nextCursor, hasMore };
   } finally {
     if (ownsDb && db && typeof db.close === 'function') db.close();
   }

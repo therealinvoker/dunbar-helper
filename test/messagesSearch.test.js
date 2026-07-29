@@ -192,11 +192,14 @@ test('searchMessages returns ranked, attributed, contact-scoped hits (incl. grou
   const fromAlice = hits.find((r) => r.messageRowId === 10);
   assert.equal(fromAlice.personName, 'Alice');
   assert.equal(fromAlice.chatName, null);
+  // Each hit now carries the chat.db chat ROWID so the friend card can zero in on the exact thread.
+  assert.equal(fromAlice.chatId, 100);
 
   const groupFromBob = hits.find((r) => r.messageRowId === 12);
   assert.equal(groupFromBob.personId, 'p-bob');
   assert.equal(groupFromBob.isGroup, true);
   assert.equal(groupFromBob.chatName, 'Weekend Trip');
+  assert.equal(groupFromBob.chatId, 200);
 
   const groupFromStranger = hits.find((r) => r.messageRowId === 13);
   assert.equal(groupFromStranger.personId, 'p-bob'); // non-contact sender → first matched participant

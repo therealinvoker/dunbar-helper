@@ -27,7 +27,13 @@ const fs = require('node:fs');
 
 const { HANDLE_PHONE } = require('../models');
 const { queryDb, canRead } = require('../sqlite');
-const { dateToMacSeconds, macAbsoluteToDate, macDateSecondsExpr } = require('../utils');
+const {
+  dateToMacSeconds,
+  macAbsoluteToDate,
+  macDateSecondsExpr,
+  isEmail,
+  phoneMatchKey,
+} = require('../utils');
 const { MessageSource } = require('./base');
 
 const DEFAULT_WHATSAPP_DB = path.join(
@@ -81,6 +87,153 @@ function jidToPhone(jid) {
   return local.replace(/\D/g, '');
 }
 
+// Bounded-scan defaults for the per-person THREAD reader (distinct from the aggregate above); all
+// overridable by the caller and mirroring messagesSearch.js's bounded-scan discipline.
+const DEFAULT_THREAD_SCAN_LIMIT = 4000; // max ZWAMESSAGE rows examined per page
+
+// Best-effort placeholder text for a WhatsApp message whose ZTEXT is null (media / system rows),
+// keyed by ZMESSAGETYPE. WhatsApp's Core Data type codes are not officially documented and drift
+// across app versions, so this is a pragmatic mapping: any type we don't recognize falls back to a
+// generic "[Attachment]" so a media row is never rendered as blank. (Text messages carry ZTEXT and
+// never reach this table.)
+const WA_MESSAGE_TYPE_PLACEHOLDERS = {
+  1: 'Photo',
+  2: 'Video',
+  3: 'Voice message',
+  4: 'Contact card',
+  5: 'Location',
+  8: 'Document',
+  11: 'GIF',
+  14: 'Deleted message',
+  15: 'Sticker',
+};
+
+/**
+ * PURE: resolve the display text for one WhatsApp message row. Prefers the real body (`text`, from
+ * `ZTEXT`); when that is null/empty (media, voice notes, system rows) falls back to a human
+ * placeholder chosen from `messageType` (`ZMESSAGETYPE`), or a generic "[Attachment]" when the type
+ * is unknown. Never returns null — a row always renders as SOMETHING in the conversation timeline.
+ *
+ * @param {{ text?: string|null, messageType?: number|null }} row
+ * @returns {string}
+ */
+function extractWhatsAppText(row) {
+  const text = row && typeof row.text === 'string' ? row.text : null;
+  if (text && text.trim().length > 0) return text;
+  const type = row && row.messageType != null ? Number(row.messageType) : null;
+  if (type != null && WA_MESSAGE_TYPE_PLACEHOLDERS[type]) {
+    return `[${WA_MESSAGE_TYPE_PLACEHOLDERS[type]}]`;
+  }
+  return '[Attachment]';
+}
+
+/** Build the SQL that lists every 1:1 (person) chat session's PK + JID, so we can match in JS. */
+function buildSessionQuery() {
+  return `
+SELECT
+    Z_PK          AS pk,
+    ZCONTACTJID   AS jid
+FROM ZWACHATSESSION
+WHERE ZCONTACTJID LIKE '%${PERSONAL_JID_SUFFIX}'
+`;
+}
+
+/**
+ * Build the bounded, newest-first message-scan SQL for a set of chat-session PKs (numeric,
+ * caller-controlled). Mirrors messagesSearch.buildScanQuery: bounded by a lookback floor
+ * (`>= cutoffMacSeconds`), capped at `scanLimit`, and — when a finite `beforeMacSeconds` recency
+ * cursor is supplied — further restricted to messages STRICTLY OLDER than the cursor for
+ * duplicate-free older-page paging. `ZMESSAGEDATE` is Core Data time (ns or s since 2001), so it is
+ * normalized to seconds in SQL by `macDateSecondsExpr` exactly like the aggregate query above.
+ */
+function buildThreadQuery(sessionPks, cutoffMacSeconds, scanLimit, beforeMacSeconds) {
+  const dateSecs = macDateSecondsExpr('m.ZMESSAGEDATE');
+  const idList = sessionPks.join(',');
+  const cursorClause =
+    Number.isFinite(beforeMacSeconds) ? `\n  AND ${dateSecs} < ${beforeMacSeconds}` : '';
+  return `
+SELECT
+    m.Z_PK          AS rowid,
+    m.ZTEXT         AS text,
+    m.ZMESSAGETYPE  AS message_type,
+    m.ZISFROMME     AS is_from_me,
+    ${dateSecs}     AS mac_seconds
+FROM ZWAMESSAGE m
+WHERE m.ZCHATSESSION IN (${idList})
+  AND ${dateSecs} >= ${cutoffMacSeconds}${cursorClause}
+ORDER BY mac_seconds DESC
+LIMIT ${scanLimit}
+`;
+}
+
+/**
+ * Match the caller's contact points to WhatsApp 1:1 session PKs. WhatsApp is phone-only, so email
+ * values are ignored and phones are compared on the shared last-10-digit `phoneMatchKey` (so
+ * "+1 604 555-1234" matches a JID of "16045551234@s.whatsapp.net"). Returns the numeric session PKs
+ * whose JID phone matches ANY of the person's phone values.
+ *
+ * @param {{ prepare: (sql: string) => { all: () => object[] } }} db  injected read handle
+ * @param {string[]} contactValues  the person's phone/email contact points
+ * @returns {number[]}
+ */
+function resolveSessionPks(db, contactValues) {
+  const keys = new Set();
+  for (const v of contactValues || []) {
+    if (!v || isEmail(v)) continue;
+    const k = phoneMatchKey(v);
+    if (k) keys.add(k);
+  }
+  if (keys.size === 0) return [];
+  const pks = [];
+  for (const row of db.prepare(buildSessionQuery()).all()) {
+    const phone = jidToPhone(row.jid);
+    if (phone && keys.has(phoneMatchKey(phone))) pks.push(Number(row.pk));
+  }
+  return pks;
+}
+
+/**
+ * Read ONE bounded page of a person's 1:1 WhatsApp thread as normalized timeline items. DB-touching
+ * but injectable: pass a read handle exposing `prepare(sql).all()` (tests inject a fake; the desktop
+ * shell injects a real read-only better-sqlite3 handle). Returns `{ items, scanCapped }`, where
+ * `items` carry `source: 'whatsapp'` and the shared timeline shape so they merge with Messages items,
+ * and `scanCapped` is true when the bounded scan filled `scanLimit` (older rows may remain).
+ *
+ * Each item: `{ source, id, messageRowId, text, isFromMe, macSeconds, date }` — `text` via
+ * `extractWhatsAppText` (real body or a media placeholder), `isFromMe` from `ZISFROMME`, timestamps
+ * from `ZMESSAGEDATE` (Core Data → UTC via `macAbsoluteToDate`). Order is the raw newest-first scan
+ * order; the combined-thread orchestrator re-sorts ascending after merging with Messages.
+ *
+ * @param {object}   opts
+ * @param {object}   opts.db                injected read handle (`prepare(sql).all()`)
+ * @param {string[]} opts.contactValues     the person's phone/email contact points
+ * @param {number}   opts.cutoffMacSeconds  lookback floor (mac-seconds)
+ * @param {number}   [opts.scanLimit]       max rows examined this page
+ * @param {number}   [opts.beforeMacSeconds] recency cursor — only rows strictly older than this
+ * @returns {{ items: object[], scanCapped: boolean }}
+ */
+function readWhatsAppThread({
+  db,
+  contactValues,
+  cutoffMacSeconds,
+  scanLimit = DEFAULT_THREAD_SCAN_LIMIT,
+  beforeMacSeconds,
+}) {
+  const pks = resolveSessionPks(db, contactValues);
+  if (pks.length === 0) return { items: [], scanCapped: false };
+  const rows = db.prepare(buildThreadQuery(pks, cutoffMacSeconds, scanLimit, beforeMacSeconds)).all();
+  const items = rows.map((r) => ({
+    source: 'whatsapp',
+    id: `whatsapp:${Number(r.rowid)}`,
+    messageRowId: Number(r.rowid),
+    text: extractWhatsAppText({ text: r.text, messageType: r.message_type }),
+    isFromMe: !!r.is_from_me,
+    macSeconds: r.mac_seconds,
+    date: macAbsoluteToDate(r.mac_seconds).toISOString(),
+  }));
+  return { items, scanCapped: rows.length >= scanLimit };
+}
+
 class WhatsAppSource extends MessageSource {
   constructor(dbPath = DEFAULT_WHATSAPP_DB) {
     super();
@@ -120,4 +273,16 @@ class WhatsAppSource extends MessageSource {
   }
 }
 
-module.exports = { WhatsAppSource, DEFAULT_WHATSAPP_DB, buildAggQuery, jidToPhone };
+module.exports = {
+  WhatsAppSource,
+  DEFAULT_WHATSAPP_DB,
+  buildAggQuery,
+  jidToPhone,
+  extractWhatsAppText,
+  buildSessionQuery,
+  buildThreadQuery,
+  resolveSessionPks,
+  readWhatsAppThread,
+  WA_MESSAGE_TYPE_PLACEHOLDERS,
+  DEFAULT_THREAD_SCAN_LIMIT,
+};

@@ -436,6 +436,10 @@ function searchMessages(opts) {
           personId: person.personId,
           personName: person.name,
           handle: person.handle,
+          // The chat.db chat ROWID this hit belongs to. Threaded through so the friend card can
+          // "zero in" on the EXACT clicked conversation (see messagesThread.getCombinedThread) rather
+          // than re-resolving the person's chats from scratch.
+          chatId,
           isGroup,
           chatName: isGroup ? displayName.get(chatId) || null : null,
           snippet: hasContent ? buildSnippet(text, matchedTerms) : buildHeadSnippet(text),

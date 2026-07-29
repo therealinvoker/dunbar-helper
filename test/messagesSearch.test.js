@@ -14,7 +14,11 @@ const {
   buildContactIndex,
   resolveHandles,
   countOccurrences,
+  tokenizeQuery,
+  contactNameMatchesTerm,
+  detectPersonTerms,
   buildSnippet,
+  buildHeadSnippet,
   rankHits,
   buildScanQuery,
 } = require('../src/sources/messagesSearch');
@@ -279,4 +283,181 @@ test('searchMessages flags hasMore when the bounded scan fills its scanLimit', (
   assert.deepEqual(hits.map((h) => h.messageRowId), [11]);
   assert.equal(hasMore, true);
   assert.equal(nextCursor, 710);
+});
+
+// --- multi-term (AND) + person-aware search --------------------------------------------------------
+
+test('tokenizeQuery splits on whitespace, lowercases, dedupes, and keeps quoted phrases whole', () => {
+  assert.deepEqual(tokenizeQuery('  Canada   SURF '), ['canada', 'surf']);
+  assert.deepEqual(tokenizeQuery('surf surf canada'), ['surf', 'canada']); // deduped, order kept
+  assert.deepEqual(tokenizeQuery('"new york" surf'), ['new york', 'surf']); // quoted phrase = one term
+  assert.deepEqual(tokenizeQuery(''), []);
+  assert.deepEqual(tokenizeQuery(null), []);
+});
+
+test('contactNameMatchesTerm matches on full-name substring and first-name token prefix', () => {
+  assert.equal(contactNameMatchesTerm('Joel Ramirez', 'joel'), true);
+  assert.equal(contactNameMatchesTerm('Joel Ramirez', 'ram'), true); // last-name token prefix
+  assert.equal(contactNameMatchesTerm('Joel Ramirez', 'surf'), false);
+});
+
+test('detectPersonTerms partitions person vs content terms and collects the person scope', () => {
+  const contacts = [
+    { personId: 'p-joel', name: 'Joel Ramirez', values: [] },
+    { personId: 'p-kate', name: 'Kate Winters', values: [] },
+  ];
+
+  const joelSurf = detectPersonTerms(['joel', 'surf'], contacts);
+  assert.deepEqual(joelSurf.personTerms, ['joel']);
+  assert.deepEqual(joelSurf.contentTerms, ['surf']);
+  assert.deepEqual([...joelSurf.personScopeIds], ['p-joel']);
+
+  const canadaSurf = detectPersonTerms(['canada', 'surf'], contacts);
+  assert.deepEqual(canadaSurf.personTerms, []);
+  assert.deepEqual(canadaSurf.contentTerms, ['canada', 'surf']);
+  assert.equal(canadaSurf.personScopeIds.size, 0);
+});
+
+test('buildSnippet windows around the earliest matched term from a term list', () => {
+  const text = `${'x'.repeat(60)} surf then canada`;
+
+  const snippet = buildSnippet(text, ['canada', 'surf'], 10);
+
+  assert.ok(snippet.startsWith('…')); // truncated on the left (match is deep in the text)
+  assert.ok(snippet.toLowerCase().includes('surf')); // anchored on the earliest term (surf < canada)
+});
+
+test('buildHeadSnippet returns the leading window for person-only (no content term) hits', () => {
+  const snippet = buildHeadSnippet(`${'a'.repeat(200)}`, 20);
+
+  assert.ok(!snippet.startsWith('…')); // starts at the head
+  assert.ok(snippet.endsWith('…')); // truncated tail
+  assert.equal(snippet.length, 41); // 2*radius chars + the ellipsis
+});
+
+// A second fake chat.db for the person-scoping / AND scenarios. Joel and Kate each have a 1:1 chat.
+// Joel's chat carries BOTH "canada" and "surf" (across messages); Kate's carries ONLY "surf" — so an
+// AND query for "canada surf" must qualify Joel and drop Kate, and a "joel surf" person query must
+// scope to Joel and never scan Kate's chat at all.
+const P_CONTACTS = [
+  { personId: 'p-joel', name: 'Joel Ramirez', values: ['+16045551000'] },
+  { personId: 'p-kate', name: 'Kate Winters', values: ['+16045552000'] },
+];
+
+const P_HANDLE_ROWS = [
+  { rowid: 1, handle: '+16045551000' }, // Joel
+  { rowid: 2, handle: '+16045552000' }, // Kate
+];
+
+const P_MEMBERSHIP_ROWS = [
+  { chat_id: 100, handle_id: 1 }, // 1:1 with Joel
+  { chat_id: 200, handle_id: 2 }, // 1:1 with Kate
+];
+
+const P_CHAT_ROWS = [
+  { rowid: 100, display_name: null },
+  { rowid: 200, display_name: null },
+];
+
+const P_MESSAGE_ROWS = [
+  // Joel
+  { chat_id: 100, rowid: 10, text: 'Canada is beautiful this time of year', attributed_body: null, handle_id: 1, is_from_me: 0, mac_seconds: 900 },
+  { chat_id: 100, rowid: 11, text: 'went surfing yesterday with friends', attributed_body: null, handle_id: 1, is_from_me: 0, mac_seconds: 800 },
+  { chat_id: 100, rowid: 12, text: 'surf trip to Canada next week, so much surf', attributed_body: null, handle_id: 1, is_from_me: 0, mac_seconds: 700 },
+  { chat_id: 100, rowid: 13, text: 'let us grab coffee', attributed_body: null, handle_id: 1, is_from_me: 0, mac_seconds: 600 },
+  // Kate — surf but never canada
+  { chat_id: 200, rowid: 20, text: 'surfing every weekend', attributed_body: null, handle_id: 2, is_from_me: 0, mac_seconds: 850 },
+  { chat_id: 200, rowid: 21, text: 'beach day', attributed_body: null, handle_id: 2, is_from_me: 0, mac_seconds: 650 },
+];
+
+function makePersonDb() {
+  return {
+    prepare(sql) {
+      return {
+        all() {
+          if (sql.includes('chat_message_join')) {
+            const m = sql.match(/IN \(([^)]+)\)/);
+            const allowed = new Set((m ? m[1].split(',') : []).map((s) => Number(s.trim())));
+            const before = sql.match(/<\s*(\d+)/);
+            const limit = sql.match(/LIMIT\s+(\d+)/);
+            let rows = P_MESSAGE_ROWS.filter((row) => allowed.has(row.chat_id));
+            if (before) rows = rows.filter((row) => row.mac_seconds < Number(before[1]));
+            rows = rows.sort((a, b) => b.mac_seconds - a.mac_seconds);
+            if (limit) rows = rows.slice(0, Number(limit[1]));
+            return rows;
+          }
+          if (sql.includes('chat_handle_join')) return P_MEMBERSHIP_ROWS;
+          if (sql.includes('FROM handle')) return P_HANDLE_ROWS;
+          if (sql.includes('FROM chat')) return P_CHAT_ROWS;
+          return [];
+        },
+      };
+    },
+  };
+}
+
+test('searchMessages ANDs content terms at the CONVERSATION level (both present qualifies, one does not)', () => {
+  // "canada surf": no term names a contact → both are content terms, scan spans all contacts. Joel's
+  // chat has BOTH terms (across messages) → qualifies; Kate's has ONLY surf → dropped entirely.
+  const { hits } = searchMessages({ db: makePersonDb(), query: 'canada surf', contacts: P_CONTACTS });
+
+  const ids = hits.map((h) => h.messageRowId);
+  // Only Joel's term-bearing messages surface (10=canada, 11=surf, 12=both); 13 (no term) is omitted.
+  assert.deepEqual(ids, [10, 11, 12]);
+  assert.ok(hits.every((h) => h.personId === 'p-joel'));
+  // Kate never appears — her conversation is missing "canada".
+  assert.ok(!hits.some((h) => h.personId === 'p-kate'));
+});
+
+test('searchMessages scopes to a person named by a term and ANDs only the remaining content terms', () => {
+  // "joel surf": "joel" names contact Joel → scope to Joel's chat; "surf" is the lone content term.
+  const { hits } = searchMessages({ db: makePersonDb(), query: 'joel surf', contacts: P_CONTACTS });
+
+  const ids = hits.map((h) => h.messageRowId);
+  // Joel's surf-bearing messages only (11, 12). Kate has surf too but is OUTSIDE the person scope.
+  assert.deepEqual(ids, [11, 12]);
+  assert.ok(hits.every((h) => h.personId === 'p-joel'));
+  assert.ok(!ids.includes(20)); // Kate's surf message is never scanned
+});
+
+test('searchMessages returns a person\'s most-recent messages when the query is only a person', () => {
+  // "joel": person term with ZERO content terms → surface Joel's recent messages, no content filter.
+  const { hits } = searchMessages({ db: makePersonDb(), query: 'joel', contacts: P_CONTACTS });
+
+  assert.deepEqual(hits.map((h) => h.messageRowId), [10, 11, 12, 13]); // all of Joel's, recency order
+  assert.ok(hits.every((h) => h.personId === 'p-joel'));
+  assert.equal(hits[0].matchCount, 0); // no content term → zero occurrences
+  assert.ok(hits[0].snippet && hits[0].snippet.length > 0); // still carries a lead snippet
+});
+
+test('searchMessages reports multi-term matchCount and a term-anchored snippet', () => {
+  const { hits } = searchMessages({ db: makePersonDb(), query: 'canada surf', contacts: P_CONTACTS });
+
+  const both = hits.find((h) => h.messageRowId === 12); // "surf trip to Canada next week, so much surf"
+  assert.equal(both.matchCount, 3); // canada×1 + surf×2
+  assert.equal(both.distinctTermCount, 2);
+  assert.ok(both.snippet.toLowerCase().includes('surf'));
+  assert.ok(both.snippet.toLowerCase().includes('canada'));
+});
+
+test('searchMessages pages the AND-gated results by recency, preserving the cursor', () => {
+  const page1 = searchMessages({ db: makePersonDb(), query: 'canada surf', contacts: P_CONTACTS, limit: 2 });
+
+  assert.deepEqual(page1.hits.map((h) => h.messageRowId), [10, 11]); // two newest qualifying hits
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.nextCursor, 800); // oldest returned
+
+  const page2 = searchMessages({
+    db: makePersonDb(),
+    query: 'canada surf',
+    contacts: P_CONTACTS,
+    limit: 2,
+    beforeMacSeconds: 800,
+  });
+
+  // Joel's chat still qualifies within the older window (msg12 carries both terms); only its
+  // term-bearing message surfaces, and there is nothing older after it.
+  assert.deepEqual(page2.hits.map((h) => h.messageRowId), [12]);
+  assert.equal(page2.hasMore, false);
+  assert.equal(page2.nextCursor, null);
 });

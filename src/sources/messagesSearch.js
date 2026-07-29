@@ -106,27 +106,120 @@ function countOccurrences(haystack, needle) {
 }
 
 /**
- * Produce a single-line snippet windowed around the first (case-insensitive) match of `query` in
- * `text`, with ellipses when truncated. Returns null when there is no match.
+ * Split a raw query into search TERMS: whitespace-separated, lowercased, empties dropped, and deduped
+ * (preserving first-seen order). "Double-quoted phrases" are kept as a SINGLE literal term (so
+ * `surf "new york"` → ['surf', 'new york']). This is the sole tokenizer for the new multi-term AND
+ * semantics; both person-term detection and content matching consume its output.
+ */
+function tokenizeQuery(query) {
+  if (typeof query !== 'string') return [];
+  const terms = [];
+  // Either a "quoted phrase" (group 1, quotes stripped) or a bare run of non-whitespace (group 2).
+  const re = /"([^"]+)"|(\S+)/g;
+  let m;
+  while ((m = re.exec(query)) !== null) {
+    const raw = (m[1] !== undefined ? m[1] : m[2]).trim().toLowerCase();
+    if (raw) terms.push(raw);
+  }
+  return [...new Set(terms)];
+}
+
+/**
+ * True when `term` names the contact `name`: a case-insensitive substring of the full name, or the
+ * prefix of any name token (so "joel" matches "Joel Ramirez" and "ram" matches its last name).
+ */
+function contactNameMatchesTerm(name, term) {
+  if (typeof name !== 'string' || !term) return false;
+  const n = name.toLowerCase();
+  if (n.includes(term)) return true;
+  return n.split(/\s+/).some((tok) => tok.startsWith(term));
+}
+
+/**
+ * Partition query `terms` into PERSON terms (each matches ≥1 known contact's NAME) and CONTENT terms
+ * (everything else — must appear in message bodies), and collect the `personScopeIds` of every
+ * contact any person term named.
+ *
+ * Edge case (documented): a term that matches BOTH a contact name AND could appear as content is
+ * treated as a PERSON term (person-match wins) and is therefore CONSUMED as scope — it is NOT also
+ * required in message content. This mirrors the intent that "joel" scopes to the person Joel rather
+ * than demanding the literal word "joel" inside messages.
+ *
+ * @returns {{ personTerms: string[], contentTerms: string[], personScopeIds: Set }}
+ */
+function detectPersonTerms(terms, contacts) {
+  const list = Array.isArray(contacts) ? contacts : [];
+  const personTerms = [];
+  const contentTerms = [];
+  const personScopeIds = new Set();
+  for (const term of terms) {
+    let matchedAny = false;
+    for (const c of list) {
+      if (c && contactNameMatchesTerm(c.name, term)) {
+        matchedAny = true;
+        if (c.personId != null) personScopeIds.add(c.personId);
+      }
+    }
+    (matchedAny ? personTerms : contentTerms).push(term);
+  }
+  return { personTerms, contentTerms, personScopeIds };
+}
+
+/**
+ * Produce a single-line snippet from `text`, windowed around the EARLIEST (case-insensitive) match of
+ * any query term, with ellipses when truncated. `query` may be a single term (string) or a list of
+ * content terms (array) — with a list, the window centres on whichever term appears first, so the
+ * snippet is anchored on real matched content. Returns null when no term matches. Emphasis of ALL
+ * matched terms within the snippet is a UI concern (the app re-highlights every content term).
  */
 function buildSnippet(text, query, radius = SNIPPET_RADIUS) {
   if (!text || !query) return null;
+  const terms = (Array.isArray(query) ? query : [query])
+    .map((t) => (typeof t === 'string' ? t.trim().toLowerCase() : ''))
+    .filter(Boolean);
+  if (terms.length === 0) return null;
   const flat = text.replace(/\s+/g, ' ').trim();
-  const idx = flat.toLowerCase().indexOf(query.toLowerCase());
+  const lower = flat.toLowerCase();
+  let idx = -1;
+  let matchLen = 0;
+  for (const term of terms) {
+    const i = lower.indexOf(term);
+    if (i !== -1 && (idx === -1 || i < idx)) {
+      idx = i;
+      matchLen = term.length;
+    }
+  }
   if (idx === -1) return null;
   const start = Math.max(0, idx - radius);
-  const end = Math.min(flat.length, idx + query.length + radius);
+  const end = Math.min(flat.length, idx + matchLen + radius);
   const core = flat.slice(start, end);
   return `${start > 0 ? '…' : ''}${core}${end < flat.length ? '…' : ''}`;
 }
 
 /**
- * Rank hits by recency first, then by in-message hit count. Returns a NEW sorted array; does not
- * mutate the input.
+ * Produce a lead snippet (the head of the flattened text, ellipsised when truncated) for hits with NO
+ * content term to anchor on — the person-only query case ("joel"), where we surface a person's most
+ * recent messages verbatim rather than a term-centred window.
+ */
+function buildHeadSnippet(text, radius = SNIPPET_RADIUS) {
+  if (!text) return null;
+  const flat = text.replace(/\s+/g, ' ').trim();
+  if (!flat) return null;
+  const end = Math.min(flat.length, radius * 2);
+  return `${flat.slice(0, end)}${end < flat.length ? '…' : ''}`;
+}
+
+/**
+ * Rank hits by recency first, then by match RICHNESS: more distinct content terms matched, then more
+ * total occurrences. Returns a NEW sorted array; does not mutate the input. `distinctTermCount` is
+ * optional (defaults to 0) so single-term / legacy hits rank purely on recency then occurrence count.
  */
 function rankHits(hits) {
   return [...hits].sort((a, b) => {
     if (b.macSeconds !== a.macSeconds) return b.macSeconds - a.macSeconds;
+    const bd = b.distinctTermCount || 0;
+    const ad = a.distinctTermCount || 0;
+    if (bd !== ad) return bd - ad;
     return b.matchCount - a.matchCount;
   });
 }
@@ -187,7 +280,10 @@ function emptyPage() {
  * @param {object}   [opts.db]               an injected read handle exposing `prepare(sql).all()`
  *                                           (for testing / reuse); when omitted we open `dbPath`
  *                                           read-only and close it when done
- * @param {string}   opts.query              the search term (case-insensitive substring)
+ * @param {string}   opts.query              the raw search string. Tokenized on whitespace into TERMS
+ *                                           (lowercased; "quoted phrases" kept whole). Terms that name
+ *                                           a known contact SCOPE the search to that person's chats;
+ *                                           the rest are CONTENT terms ANDed across each conversation.
  * @param {Array}    opts.contacts           `[{ personId, name, values: string[] }]`
  * @param {number}   [opts.lookbackDays]     scan window in days (default ~5y)
  * @param {number}   [opts.scanLimit]        max messages examined per page (default 5000)
@@ -214,6 +310,14 @@ function searchMessages(opts) {
   const trimmed = typeof query === 'string' ? query.trim() : '';
   if (!trimmed || !Array.isArray(contacts) || contacts.length === 0) return emptyPage();
 
+  // Multi-term semantics: tokenize, then split into PERSON terms (name a known contact → scope) and
+  // CONTENT terms (must appear in bodies, ANDed per conversation). `personScopeIds` is the union of
+  // every person a person term named.
+  const terms = tokenizeQuery(trimmed);
+  if (terms.length === 0) return emptyPage();
+  const { contentTerms, personScopeIds } = detectPersonTerms(terms, contacts);
+  const hasContent = contentTerms.length > 0;
+
   const index = buildContactIndex(contacts);
   if (index.phone.size === 0 && index.email.size === 0) return emptyPage();
 
@@ -239,7 +343,14 @@ function searchMessages(opts) {
         matchedParticipants.set(chatId, list);
       }
     }
-    const chatIds = [...matchedParticipants.keys()];
+    let chatIds = [...matchedParticipants.keys()];
+    // Person scoping: when one or more terms named a contact, restrict the scan to chats in which one
+    // of those matched persons participates (INTERSECTED with the existing contact-scoping above).
+    if (personScopeIds.size > 0) {
+      chatIds = chatIds.filter((chatId) =>
+        (matchedParticipants.get(chatId) || []).some((p) => personScopeIds.has(p.personId)),
+      );
+    }
     if (chatIds.length === 0) return emptyPage();
 
     const displayName = new Map();
@@ -251,36 +362,76 @@ function searchMessages(opts) {
     const cursor = Number.isFinite(beforeMacSeconds) ? beforeMacSeconds : undefined;
     const messages = rows(buildScanQuery(chatIds, cutoff, scanLimit, cursor));
 
-    const hits = [];
+    // First pass: decode each scanned message, record which CONTENT terms it contains (and how many
+    // occurrences), and group by conversation so we can apply the conversation-level AND gate. Message
+    // order (recency desc) is preserved within each chat's bucket.
+    //
+    // KNOWN LIMITATION: the conversation-level AND is evaluated ONLY over the messages in THIS page's
+    // bounded scan window (lookback floor + `scanLimit`, older than the cursor). A content term that
+    // appears solely OUTSIDE that window won't be seen, so a conversation that truly contains every
+    // term across all time can be missed on a given page. This is an accepted recall trade-off for a
+    // simple, responsive, duplicate-free cursor (paging deeper scans older windows).
+    const perChat = new Map(); // chatId -> { termsSeen: Set<string>, msgs: [{ msg, text, matchedTerms, occ }] }
     for (const msg of messages) {
       const text = decodeAttributedBody(msg.attributed_body, msg.text);
       if (!text) continue;
-      const matchCount = countOccurrences(text, trimmed);
-      if (matchCount === 0) continue;
-
+      const matchedTerms = [];
+      let occ = 0;
+      for (const term of contentTerms) {
+        const c = countOccurrences(text, term);
+        if (c > 0) {
+          matchedTerms.push(term);
+          occ += c;
+        }
+      }
       const chatId = Number(msg.chat_id);
-      const isGroup = (participantCount.get(chatId) || 0) > 1;
+      let entry = perChat.get(chatId);
+      if (!entry) {
+        entry = { termsSeen: new Set(), msgs: [] };
+        perChat.set(chatId, entry);
+      }
+      for (const t of matchedTerms) entry.termsSeen.add(t);
+      entry.msgs.push({ msg, text, matchedTerms, occ });
+    }
 
-      // Attribute the hit to a single friend: the sending contact when a contact sent it, otherwise
-      // the chat's matched participant (the sole partner in a 1:1, or the first matched contact in a
-      // group where the user or a non-contact sent the message).
-      let person = null;
-      if (!msg.is_from_me) person = handleToPerson.get(Number(msg.handle_id)) || null;
-      if (!person) person = (matchedParticipants.get(chatId) || [])[0] || null;
-      if (!person) continue;
+    // Second pass: keep only conversations that satisfy the AND gate — every content term appears
+    // somewhere in the chat's scanned window (person-only queries, with no content terms, qualify
+    // every scoped chat). For qualifying chats, emit a snippet hit per message that carries at least
+    // one content term (or every message, for person-only). Snippets window on the matched terms;
+    // person-only hits fall back to a lead snippet of the recent message.
+    const hits = [];
+    for (const entry of perChat.values()) {
+      const qualifies = !hasContent || contentTerms.every((t) => entry.termsSeen.has(t));
+      if (!qualifies) continue;
 
-      hits.push({
-        personId: person.personId,
-        personName: person.name,
-        handle: person.handle,
-        isGroup,
-        chatName: isGroup ? displayName.get(chatId) || null : null,
-        snippet: buildSnippet(text, trimmed),
-        matchCount,
-        macSeconds: msg.mac_seconds,
-        date: macAbsoluteToDate(msg.mac_seconds).toISOString(),
-        messageRowId: Number(msg.rowid),
-      });
+      for (const { msg, text, matchedTerms, occ } of entry.msgs) {
+        if (hasContent && matchedTerms.length === 0) continue;
+
+        const chatId = Number(msg.chat_id);
+        const isGroup = (participantCount.get(chatId) || 0) > 1;
+
+        // Attribute the hit to a single friend: the sending contact when a contact sent it, otherwise
+        // the chat's matched participant (the sole partner in a 1:1, or the first matched contact in a
+        // group where the user or a non-contact sent the message).
+        let person = null;
+        if (!msg.is_from_me) person = handleToPerson.get(Number(msg.handle_id)) || null;
+        if (!person) person = (matchedParticipants.get(chatId) || [])[0] || null;
+        if (!person) continue;
+
+        hits.push({
+          personId: person.personId,
+          personName: person.name,
+          handle: person.handle,
+          isGroup,
+          chatName: isGroup ? displayName.get(chatId) || null : null,
+          snippet: hasContent ? buildSnippet(text, matchedTerms) : buildHeadSnippet(text),
+          matchCount: occ,
+          distinctTermCount: matchedTerms.length,
+          macSeconds: msg.mac_seconds,
+          date: macAbsoluteToDate(msg.mac_seconds).toISOString(),
+          messageRowId: Number(msg.rowid),
+        });
+      }
     }
 
     // Rank the whole scanned window, then slice to one page. `hasMore` is honest about deeper recall:
@@ -315,7 +466,11 @@ module.exports = {
   buildContactIndex,
   resolveHandles,
   countOccurrences,
+  tokenizeQuery,
+  contactNameMatchesTerm,
+  detectPersonTerms,
   buildSnippet,
+  buildHeadSnippet,
   rankHits,
   buildScanQuery,
   DEFAULT_LOOKBACK_DAYS,

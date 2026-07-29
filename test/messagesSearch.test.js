@@ -295,6 +295,15 @@ test('tokenizeQuery splits on whitespace, lowercases, dedupes, and keeps quoted 
   assert.deepEqual(tokenizeQuery(null), []);
 });
 
+test('tokenizeQuery drops punctuation-only tokens so "joel + canada" == "joel canada"', () => {
+  // A lone "+" (or any punctuation-only run) the user typed as a separator is NOT a content term.
+  assert.deepEqual(tokenizeQuery('joel + canada'), ['joel', 'canada']);
+  assert.deepEqual(tokenizeQuery('canada - surf'), ['canada', 'surf']);
+  assert.deepEqual(tokenizeQuery('!!! ??? +'), []); // all-punctuation query → no terms
+  // Tokens that merely CONTAIN punctuation but carry an alphanumeric are kept verbatim.
+  assert.deepEqual(tokenizeQuery('+1 c++'), ['+1', 'c++']);
+});
+
 test('contactNameMatchesTerm matches on full-name substring and first-name token prefix', () => {
   assert.equal(contactNameMatchesTerm('Joel Ramirez', 'joel'), true);
   assert.equal(contactNameMatchesTerm('Joel Ramirez', 'ram'), true); // last-name token prefix
@@ -460,4 +469,78 @@ test('searchMessages pages the AND-gated results by recency, preserving the curs
   assert.deepEqual(page2.hits.map((h) => h.messageRowId), [12]);
   assert.equal(page2.hasMore, false);
   assert.equal(page2.nextCursor, null);
+});
+
+// --- person scope + content AND across MULTIPLE person chats (the "joel canada" bug) --------------
+// Joel participates in TWO chats: 100 mentions "canada", 101 never does. A "joel canada" query must
+// scope to Joel AND still require the content term per conversation — surfacing ONLY chat 100, NOT
+// every conversation Joel is in. This is the exact case the single-chat person fixtures above cannot
+// exercise. "joel + canada" (a literal "+" typed between terms) must behave identically.
+const MC_CONTACTS = [{ personId: 'p-joel', name: 'Joel Ramirez', values: ['+16045551000'] }];
+
+const MC_HANDLE_ROWS = [{ rowid: 1, handle: '+16045551000' }];
+
+const MC_MEMBERSHIP_ROWS = [
+  { chat_id: 100, handle_id: 1 }, // Joel chat A — mentions canada
+  { chat_id: 101, handle_id: 1 }, // Joel chat B — no canada
+];
+
+const MC_CHAT_ROWS = [
+  { rowid: 100, display_name: null },
+  { rowid: 101, display_name: null },
+];
+
+const MC_MESSAGE_ROWS = [
+  { chat_id: 100, rowid: 10, text: 'our trip to Canada was unreal', attributed_body: null, handle_id: 1, is_from_me: 0, mac_seconds: 900 },
+  { chat_id: 100, rowid: 11, text: 'lets grab coffee soon', attributed_body: null, handle_id: 1, is_from_me: 0, mac_seconds: 890 },
+  { chat_id: 101, rowid: 20, text: 'happy birthday!', attributed_body: null, handle_id: 1, is_from_me: 0, mac_seconds: 800 },
+  { chat_id: 101, rowid: 21, text: 'see you at the game', attributed_body: null, handle_id: 1, is_from_me: 0, mac_seconds: 790 },
+];
+
+function makeMultiChatJoelDb() {
+  return {
+    prepare(sql) {
+      return {
+        all() {
+          if (sql.includes('chat_message_join')) {
+            const m = sql.match(/IN \(([^)]+)\)/);
+            const allowed = new Set((m ? m[1].split(',') : []).map((s) => Number(s.trim())));
+            const before = sql.match(/<\s*(\d+)/);
+            const limit = sql.match(/LIMIT\s+(\d+)/);
+            let rows = MC_MESSAGE_ROWS.filter((row) => allowed.has(row.chat_id));
+            if (before) rows = rows.filter((row) => row.mac_seconds < Number(before[1]));
+            rows = rows.sort((a, b) => b.mac_seconds - a.mac_seconds);
+            if (limit) rows = rows.slice(0, Number(limit[1]));
+            return rows;
+          }
+          if (sql.includes('chat_handle_join')) return MC_MEMBERSHIP_ROWS;
+          if (sql.includes('FROM handle')) return MC_HANDLE_ROWS;
+          if (sql.includes('FROM chat')) return MC_CHAT_ROWS;
+          return [];
+        },
+      };
+    },
+  };
+}
+
+test('searchMessages composes person scope + content AND: only the person chats containing the content term surface', () => {
+  // "joel canada": scope to Joel (person term) AND require "canada" per conversation. Chat 100 has it,
+  // chat 101 does not → ONLY chat 100's canada message surfaces. It must NOT return every Joel thread.
+  const { hits } = searchMessages({ db: makeMultiChatJoelDb(), query: 'joel canada', contacts: MC_CONTACTS });
+
+  assert.deepEqual(hits.map((h) => h.messageRowId), [10]);
+  assert.ok(hits.every((h) => h.personId === 'p-joel'));
+  // Chat 101 (birthday/game — no "canada") is dropped even though Joel is in it.
+  assert.ok(!hits.some((h) => h.messageRowId === 20 || h.messageRowId === 21));
+});
+
+test('searchMessages treats "joel + canada" (literal +) exactly like "joel canada"', () => {
+  const withPlus = searchMessages({ db: makeMultiChatJoelDb(), query: 'joel + canada', contacts: MC_CONTACTS });
+  const withoutPlus = searchMessages({ db: makeMultiChatJoelDb(), query: 'joel canada', contacts: MC_CONTACTS });
+
+  assert.deepEqual(withPlus.hits.map((h) => h.messageRowId), [10]);
+  assert.deepEqual(
+    withPlus.hits.map((h) => h.messageRowId),
+    withoutPlus.hits.map((h) => h.messageRowId),
+  );
 });

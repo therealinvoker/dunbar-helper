@@ -461,6 +461,7 @@ function listAddressBookPeople(dbPaths = null) {
 module.exports = {
   ContactResolver,
   addressbookDbPaths,
+  collectAddressBookRecords,
   ADDRESSBOOK_DIR,
   contactPhotoDataUri,
   embeddedImageBytes,

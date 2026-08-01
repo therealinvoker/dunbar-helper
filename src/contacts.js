@@ -373,13 +373,40 @@ class ContactResolver {
  * so a record already loaded from another DB isn't duplicated. Never throws for a missing row; the
  * caller wraps the whole DB in try/catch so a locked/odd-schema DB is skipped.
  */
+/**
+ * The ZABCDRECORD columns the person-emitting path reads, INCLUDING the stable
+ * Contacts identifier `ZUNIQUEID`. Real macOS AddressBook v22 DBs always carry
+ * `ZUNIQUEID`, but a fixture or an unexpected schema variant may not — so this
+ * tries the id-bearing SELECT first and, ONLY if the column is missing, falls
+ * back to the original id-less SELECT (mapping `ZUNIQUEID` to null). Without the
+ * fallback a missing column would throw and the caller's per-DB try/catch would
+ * skip the ENTIRE address book, which would be a far worse regression than
+ * simply degrading to no stable id.
+ */
+function queryRecordRowsWithSourceId(dbPath) {
+  const withId =
+    'SELECT Z_PK, ZUNIQUEID, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION, ZNICKNAME, ' +
+    'ZTHUMBNAILIMAGEDATA, ZIMAGEDATA FROM ZABCDRECORD';
+  try {
+    return queryDb(dbPath, withId);
+  } catch {
+    const withoutId =
+      'SELECT Z_PK, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION, ZNICKNAME, ' +
+      'ZTHUMBNAILIMAGEDATA, ZIMAGEDATA FROM ZABCDRECORD';
+    return queryDb(dbPath, withoutId).map((r) => ({ ...r, ZUNIQUEID: null }));
+  }
+}
+
+/** Trimmed non-empty stable identifier, or null. Keeps empty/absent ids from becoming a match key. */
+function normalizeSourceId(raw) {
+  if (raw == null) return null;
+  const s = String(raw).trim();
+  return s ? s : null;
+}
+
 function collectAddressBookRecords(dbPath, byKey) {
   const local = new Map(); // Z_PK -> record (this DB only)
-  const recordRows = queryDb(
-    dbPath,
-    'SELECT Z_PK, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION, ZNICKNAME, ' +
-      'ZTHUMBNAILIMAGEDATA, ZIMAGEDATA FROM ZABCDRECORD',
-  );
+  const recordRows = queryRecordRowsWithSourceId(dbPath);
   for (const r of recordRows) {
     const name = displayName(r.ZFIRSTNAME, r.ZLASTNAME, r.ZORGANIZATION, r.ZNICKNAME);
     if (!name) continue; // a nameless card can't become a person
@@ -394,7 +421,14 @@ function collectAddressBookRecords(dbPath, byKey) {
       externalImagePath(r.ZTHUMBNAILIMAGEDATA, dbPath) ||
       externalImagePath(r.ZIMAGEDATA, dbPath) ||
       null;
-    const record = { contactKey, name, phones: new Set(), emails: new Set(), photoBlob };
+    // `sourceId` is the Contacts-framework STABLE record identifier (ZABCDRECORD.ZUNIQUEID, e.g.
+    // `41B4…-…:ABPerson`). Unlike `contactKey` (which embeds this machine's db path + a per-DB
+    // rowid, and shifts if AddressBook is rebuilt or read from a different Source), ZUNIQUEID stays
+    // the SAME across edits to the card's phone/email/name — so a re-import can recognise an
+    // already-imported person by identity even after the user corrected a phone number inside Dunbar
+    // (the duplicate-on-edit bug). Null when the schema variant doesn't expose the column.
+    const sourceId = normalizeSourceId(r.ZUNIQUEID);
+    const record = { contactKey, sourceId, name, phones: new Set(), emails: new Set(), photoBlob };
     byKey.set(contactKey, record);
     local.set(r.Z_PK, record);
   }
@@ -451,6 +485,9 @@ function listAddressBookPeople(dbPaths = null) {
       name: record.name,
       phone: phones.length ? phones[0] : '',
       email: emails.length ? emails[0] : '',
+      // Stable Contacts identifier (ZUNIQUEID) so a re-import matches the SAME person even after the
+      // user edited a phone/email inside Dunbar. '' when the card had no stable id (older schema).
+      contactId: record.sourceId || '',
       // '' when the card has no embedded likeness; sips downscale runs lazily, once per exported card.
       photo: contactPhotoDataUri(record) || '',
     });
@@ -471,4 +508,5 @@ module.exports = {
   indexContactByKey,
   thumbnailDataUri,
   listAddressBookPeople,
+  normalizeSourceId,
 };

@@ -20,6 +20,7 @@ const {
   externalImageUuid,
   externalImagePath,
   readPhotoBytes,
+  normalizeSourceId,
 } = require('../src/contacts');
 
 // A tiny valid 8×8 JPEG (matches the pipeline fixture's likeness) so the sips path can turn a
@@ -155,6 +156,26 @@ test('readPhotoBytes returns inline Buffers as-is and reads external file paths'
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+// --- stable source identity (ZUNIQUEID → contactId) -------------------------------------------
+// The Contacts-framework stable record id (ZABCDRECORD.ZUNIQUEID) is what makes a re-import
+// idempotent after the user edits a phone/email inside Dunbar. `normalizeSourceId` guards the
+// value the resolver emits as each record's `sourceId` (surfaced downstream as `contactId`): a
+// present, trimmed id passes through; anything empty/absent collapses to null so a card WITHOUT a
+// stable id (older AddressBook schema / fixture) cleanly falls back to phone/email matching.
+
+test('normalizeSourceId keeps a real trimmed identifier', () => {
+  assert.equal(normalizeSourceId('ABC-123:ABPerson'), 'ABC-123:ABPerson');
+  assert.equal(normalizeSourceId('  ABC-123  '), 'ABC-123');
+  assert.equal(normalizeSourceId(42), '42');
+});
+
+test('normalizeSourceId collapses empty / whitespace / null to null (→ phone/email fallback)', () => {
+  assert.equal(normalizeSourceId(''), null);
+  assert.equal(normalizeSourceId('   '), null);
+  assert.equal(normalizeSourceId(null), null);
+  assert.equal(normalizeSourceId(undefined), null);
 });
 
 test('a contact with a 0x02 external-reference likeness produces a real photo data URI end-to-end', () => {

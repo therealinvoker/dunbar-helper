@@ -42,23 +42,35 @@ function isEmail(handle) {
 }
 
 /**
- * Normalize a phone number for display/storage: strip spaces & punctuation, keep a leading +.
- * "(555) 123-4567" -> "5551234567"; "+1 555 123 4567" -> "+15551234567".
+ * Strip a trailing dialing EXTENSION ("x123", "ext 4", "ext. 12", "extension 9", "#123", ";123") so
+ * its digits can't bleed into the number itself — an un-stripped extension lengthens the value and
+ * shifts the last-10 match key off the real trailing digits. Mirrors dunbar-app's
+ * `stripPhoneExtension` so desktop and mobile derive the same canonical form + match key. Pure.
+ */
+function stripPhoneExtension(raw) {
+  return String(raw).replace(/\s*(?:ext(?:ension)?\.?|x|#|;)\s*\.?\s*\d+\s*$/i, '');
+}
+
+/**
+ * Normalize a phone number for display/storage: drop any trailing extension, strip spaces &
+ * punctuation, keep a leading +. "(555) 123-4567" -> "5551234567"; "+1 555 123 4567" ->
+ * "+15551234567". Never truncates the number's own digits.
  */
 function normalizePhone(raw) {
-  const trimmed = raw.trim();
+  const trimmed = stripPhoneExtension(raw.trim());
   const hasPlus = trimmed.startsWith('+');
   const digits = trimmed.replace(/\D/g, '');
   return hasPlus ? `+${digits}` : digits;
 }
 
 /**
- * Stable comparison key for matching the same number across formats. Uses the last 10 digits
- * (national significant number for NANP and most numbers), so "+15551234567" matches a Contacts
- * entry stored as "(555) 123-4567". Falls back to all digits for short numbers.
+ * Stable comparison key for matching the same number across formats. Drops any extension, then uses
+ * the last 10 digits (national significant number for NANP and most numbers), so "+15551234567"
+ * matches a Contacts entry stored as "(555) 123-4567" — and "+1 555 123 4567 x88" keys identically.
+ * Falls back to all digits for short numbers. A KEY for matching only — never a stored phone value.
  */
 function phoneMatchKey(raw) {
-  const digits = raw.replace(/\D/g, '');
+  const digits = stripPhoneExtension(raw).replace(/\D/g, '');
   return digits.length >= 10 ? digits.slice(-10) : digits;
 }
 

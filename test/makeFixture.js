@@ -291,6 +291,9 @@ function buildAddressbook(dbPath) {
 CREATE TABLE ZABCDRECORD (Z_PK INTEGER PRIMARY KEY, ZUNIQUEID TEXT, ZFIRSTNAME TEXT, ZLASTNAME TEXT, ZORGANIZATION TEXT, ZNICKNAME TEXT, ZTHUMBNAILIMAGEDATA BLOB, ZIMAGEDATA BLOB);
 CREATE TABLE ZABCDPHONENUMBER (Z_PK INTEGER PRIMARY KEY, ZOWNER INTEGER, ZFULLNUMBER TEXT);
 CREATE TABLE ZABCDEMAILADDRESS (Z_PK INTEGER PRIMARY KEY, ZOWNER INTEGER, ZADDRESS TEXT);
+-- Postal addresses (ZOWNER → ZABCDRECORD.Z_PK). Real macOS AddressBook v22 stores structured
+-- street/city/state/zip/country here; the importer composes them into a single mailingAddress line.
+CREATE TABLE ZABCDPOSTALADDRESS (Z_PK INTEGER PRIMARY KEY, ZOWNER INTEGER, ZSTREET TEXT, ZCITY TEXT, ZSTATE TEXT, ZZIPCODE TEXT, ZCOUNTRYNAME TEXT);
 BEGIN;
 -- Alice carries the Contacts-framework STABLE record id (ZUNIQUEID) so the CSV surfaces a
 -- contact_id; Bob's is NULL to exercise the phone/email fallback (older card / no stable id).
@@ -299,6 +302,9 @@ INSERT INTO ZABCDRECORD (Z_PK, ZUNIQUEID, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION, 
 INSERT INTO ZABCDPHONENUMBER (Z_PK, ZOWNER, ZFULLNUMBER) VALUES (1, 1, '(555) 111-2222');
 INSERT INTO ZABCDPHONENUMBER (Z_PK, ZOWNER, ZFULLNUMBER) VALUES (2, 2, '+1 555 333 4444');
 INSERT INTO ZABCDEMAILADDRESS (Z_PK, ZOWNER, ZADDRESS) VALUES (1, 1, 'Alice@iCloud.com');
+-- Alice has a FULL postal address → composes to "100 Main St, Vancouver, BC V6B 1A1, Canada".
+-- Bob has NO postal row → his mailingAddress stays empty (proves the empty-address path end-to-end).
+INSERT INTO ZABCDPOSTALADDRESS (Z_PK, ZOWNER, ZSTREET, ZCITY, ZSTATE, ZZIPCODE, ZCOUNTRYNAME) VALUES (1, 1, '100 Main St', 'Vancouver', 'BC', 'V6B 1A1', 'Canada');
 COMMIT;
 `;
   runSqlite(dbPath, sql);

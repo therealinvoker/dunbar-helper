@@ -19,7 +19,7 @@ const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
 const { HANDLE_EMAIL, HANDLE_NAME } = require('./models');
-const { queryDb } = require('./sqlite');
+const { queryDb, openReadonly } = require('./sqlite');
 const { nameMatchKey, normalizeEmail, normalizePhone, phoneMatchKey } = require('./utils');
 
 const ADDRESSBOOK_DIR = path.join(
@@ -404,6 +404,52 @@ function normalizeSourceId(raw) {
   return s ? s : null;
 }
 
+/**
+ * PURE: compose ONE macOS AddressBook postal address (ZABCDPOSTALADDRESS columns, already mapped to
+ * named fields) into a single clean, human-readable line, or '' when there's nothing usable. Empty
+ * parts are skipped; region + postal code join with a space ("BC V6B 1A1") and the parts join with
+ * ", ". Collapses internal whitespace/newlines. Never throws.
+ *
+ * DUPLICATED (intentionally — no cross-repo import) from the mobile importer's `formatDeviceAddress`
+ * in `dunbar-app/src/lib/contacts.ts`, so a desktop-imported card and a phone-imported card compose
+ * a BYTE-IDENTICAL `mailingAddress`. Keep the two in sync. Column mapping from ZABCDPOSTALADDRESS:
+ * ZSTREET→street, ZCITY→city, ZSTATE→region, ZZIPCODE→postalCode, ZCOUNTRYNAME→country. (The mobile
+ * original returns `undefined` when empty; here we return '' to fit the CSV/emit shape.)
+ */
+function formatPostalAddress(addr) {
+  if (!addr) return '';
+  const clean = (v) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '');
+  const street = clean(addr.street);
+  const city = clean(addr.city);
+  const region = clean(addr.region);
+  const postalCode = clean(addr.postalCode);
+  const country = clean(addr.country);
+  const regionPostal = [region, postalCode].filter(Boolean).join(' ');
+  const parts = [street, city, regionPostal, country].filter(Boolean);
+  return parts.join(', ');
+}
+
+/**
+ * Read every ZABCDPOSTALADDRESS row (one per address on a card) so the person-emitting path can
+ * surface a card's mailing address. `ZOWNER` is the FK back to the owning `ZABCDRECORD.Z_PK` — the
+ * SAME owner shape as ZABCDPHONENUMBER / ZABCDEMAILADDRESS.
+ *
+ * Mirrors {@link queryRecordRowsWithSourceId}'s defensive posture: real macOS AddressBook v22 DBs
+ * always carry ZABCDPOSTALADDRESS with these columns, but a fixture or an unexpected schema variant
+ * may not — so a missing table/column must degrade to NO addresses rather than throw. If this SELECT
+ * threw, the caller's per-DB try/catch would skip the ENTIRE address book (dropping every card's
+ * name/phone/email too), a far worse regression than simply importing without a postal address.
+ */
+function queryPostalAddressRows(dbPath) {
+  const sql =
+    'SELECT ZOWNER, ZSTREET, ZCITY, ZSTATE, ZZIPCODE, ZCOUNTRYNAME FROM ZABCDPOSTALADDRESS';
+  try {
+    return queryDb(dbPath, sql);
+  } catch {
+    return []; // table/columns absent (fixture / schema variant) → no addresses, never throw
+  }
+}
+
 function collectAddressBookRecords(dbPath, byKey) {
   const local = new Map(); // Z_PK -> record (this DB only)
   const recordRows = queryRecordRowsWithSourceId(dbPath);
@@ -428,7 +474,17 @@ function collectAddressBookRecords(dbPath, byKey) {
     // already-imported person by identity even after the user corrected a phone number inside Dunbar
     // (the duplicate-on-edit bug). Null when the schema variant doesn't expose the column.
     const sourceId = normalizeSourceId(r.ZUNIQUEID);
-    const record = { contactKey, sourceId, name, phones: new Set(), emails: new Set(), photoBlob };
+    // `mailingAddress` is filled below from ZABCDPOSTALADDRESS (first non-empty address wins). '' when
+    // the card has no postal address / the table is absent. Mirrors mobile's per-card mailingAddress.
+    const record = {
+      contactKey,
+      sourceId,
+      name,
+      phones: new Set(),
+      emails: new Set(),
+      photoBlob,
+      mailingAddress: '',
+    };
     byKey.set(contactKey, record);
     local.set(r.Z_PK, record);
   }
@@ -450,6 +506,24 @@ function collectAddressBookRecords(dbPath, byKey) {
     const record = local.get(r.ZOWNER);
     if (record && r.ZADDRESS) record.emails.add(normalizeEmail(String(r.ZADDRESS)));
   }
+
+  // Postal addresses (defensive: degrades to [] if the table/columns are absent). A card can carry
+  // several addresses (Home/Work); take the FIRST that composes to a non-empty line as the person's
+  // mailingAddress, mirroring how the phone importer keeps `addresses?.[0]`. Never clobber one
+  // already set from an earlier DB (first non-empty wins, matching the phone/email first-writer rule).
+  const addressRows = queryPostalAddressRows(dbPath);
+  for (const r of addressRows) {
+    const record = local.get(r.ZOWNER);
+    if (!record || record.mailingAddress) continue;
+    const composed = formatPostalAddress({
+      street: r.ZSTREET,
+      city: r.ZCITY,
+      region: r.ZSTATE,
+      postalCode: r.ZZIPCODE,
+      country: r.ZCOUNTRYNAME,
+    });
+    if (composed) record.mailingAddress = composed;
+  }
 }
 
 /**
@@ -465,9 +539,16 @@ function collectAddressBookRecords(dbPath, byKey) {
  *
  * @param {string[]|null} dbPaths Explicit DB paths (tests pass a fixture). `null` (default)
  *   auto-discovers via addressbookDbPaths().
- * @returns {Array<{ name: string, phone: string, email: string, photo: string }>}
+ * @param {{ withPhotos?: boolean }} [opts] `withPhotos: false` SKIPS the per-card `sips` thumbnail
+ *   downscale entirely (each card's `photo` comes back `''`). The photo pipeline spawns one `sips`
+ *   subprocess per card with a likeness — hundreds of synchronous spawns on a large address book —
+ *   so callers that don't need faces (e.g. Contacts write-back, which compares only
+ *   name/phone/email/mailingAddress) MUST pass `false` to keep the read off the critical path.
+ *   Defaults to `true` so the CSV export (which does need thumbnails) is unaffected.
+ * @returns {Array<{ name: string, phone: string, email: string, mailingAddress: string,
+ *   contactId: string, photo: string }>}
  */
-function listAddressBookPeople(dbPaths = null) {
+function listAddressBookPeople(dbPaths = null, { withPhotos = true } = {}) {
   const paths = dbPaths !== null ? dbPaths : addressbookDbPaths();
   const byKey = new Map(); // contactKey -> record
   for (const dbPath of paths) {
@@ -485,14 +566,121 @@ function listAddressBookPeople(dbPaths = null) {
       name: record.name,
       phone: phones.length ? phones[0] : '',
       email: emails.length ? emails[0] : '',
+      // First composed postal address (street, city, "region postal", country), byte-identical to
+      // mobile's formatDeviceAddress. '' when the card has no postal address. The desktop CSV maps
+      // this into a `mailing_address` column the app importer already backfills (fill-empty/no-clobber).
+      mailingAddress: record.mailingAddress || '',
       // Stable Contacts identifier (ZUNIQUEID) so a re-import matches the SAME person even after the
       // user edited a phone/email inside Dunbar. '' when the card had no stable id (older schema).
       contactId: record.sourceId || '',
       // '' when the card has no embedded likeness; sips downscale runs lazily, once per exported card.
-      photo: contactPhotoDataUri(record) || '',
+      // Skipped entirely when withPhotos is false (no sips spawn) — see the opts doc above.
+      photo: withPhotos ? contactPhotoDataUri(record) || '' : '',
     });
   }
   return people;
+}
+
+/**
+ * Read ONE AddressBook card's current name/phone/email/mailingAddress by its stable Contacts id
+ * (ZABCDRECORD.ZUNIQUEID), or null when no card matches / it can't be read. This is the FAST,
+ * hot-path-safe counterpart to {@link listAddressBookPeople}: it does an INDEXED point lookup on the
+ * one card (no whole-table scan) and NEVER touches the likeness blobs or spawns `sips`, so an
+ * edit-triggered Contacts write-back can read the target card's current values in microseconds
+ * without stalling the main event loop.
+ *
+ * Photos are intentionally omitted — write-back compares only the four text fields. Every DB read is
+ * wrapped so a locked/odd-schema Source is skipped rather than throwing. Uses parameterized
+ * (`?`-bound) statements, so the caller-supplied id carries no SQL-injection surface.
+ *
+ * @param {string} contactId Stable Contacts identifier (ZUNIQUEID) to look up.
+ * @param {string[]|null} dbPaths Explicit DB paths (tests pass a fixture). `null` auto-discovers.
+ * @returns {{ name: string, phone: string, email: string, mailingAddress: string,
+ *   contactId: string } | null}
+ */
+function readAddressBookCardById(contactId, dbPaths = null) {
+  const wanted = normalizeSourceId(contactId);
+  if (!wanted) return null;
+  const paths = dbPaths !== null ? dbPaths : addressbookDbPaths();
+  for (const dbPath of paths) {
+    let db;
+    try {
+      db = openReadonly(dbPath);
+    } catch {
+      continue; // unreadable/locked/missing Source → try the next one
+    }
+    try {
+      let rec;
+      try {
+        rec = db
+          .prepare(
+            'SELECT Z_PK, ZUNIQUEID, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION, ZNICKNAME ' +
+              'FROM ZABCDRECORD WHERE ZUNIQUEID = ?',
+          )
+          .get(wanted);
+      } catch {
+        rec = null; // schema variant without ZUNIQUEID → can't match here, skip this DB
+      }
+      if (!rec) continue;
+      const pk = rec.Z_PK;
+      const phones = [];
+      try {
+        for (const r of db
+          .prepare(
+            'SELECT ZFULLNUMBER FROM ZABCDPHONENUMBER WHERE ZOWNER = ? AND ZFULLNUMBER IS NOT NULL',
+          )
+          .all(pk)) {
+          if (r.ZFULLNUMBER) phones.push(normalizePhone(String(r.ZFULLNUMBER)));
+        }
+      } catch {
+        /* no phones / table absent → leave empty */
+      }
+      const emails = [];
+      try {
+        for (const r of db
+          .prepare('SELECT ZADDRESS FROM ZABCDEMAILADDRESS WHERE ZOWNER = ? AND ZADDRESS IS NOT NULL')
+          .all(pk)) {
+          if (r.ZADDRESS) emails.push(normalizeEmail(String(r.ZADDRESS)));
+        }
+      } catch {
+        /* no emails / table absent → leave empty */
+      }
+      let mailingAddress = '';
+      try {
+        for (const r of db
+          .prepare(
+            'SELECT ZSTREET, ZCITY, ZSTATE, ZZIPCODE, ZCOUNTRYNAME FROM ZABCDPOSTALADDRESS WHERE ZOWNER = ?',
+          )
+          .all(pk)) {
+          const composed = formatPostalAddress({
+            street: r.ZSTREET,
+            city: r.ZCITY,
+            region: r.ZSTATE,
+            postalCode: r.ZZIPCODE,
+            country: r.ZCOUNTRYNAME,
+          });
+          if (composed) {
+            mailingAddress = composed; // first non-empty address wins (mirrors the full-book read)
+            break;
+          }
+        }
+      } catch {
+        /* no addresses / table absent → '' */
+      }
+      phones.sort();
+      emails.sort();
+      return {
+        name: displayName(rec.ZFIRSTNAME, rec.ZLASTNAME, rec.ZORGANIZATION, rec.ZNICKNAME),
+        phone: phones.length ? phones[0] : '',
+        email: emails.length ? emails[0] : '',
+        mailingAddress,
+        contactId: normalizeSourceId(rec.ZUNIQUEID) || wanted,
+      };
+    } finally {
+      db.close();
+    }
+  }
+  return null;
 }
 
 module.exports = {
@@ -508,5 +696,8 @@ module.exports = {
   indexContactByKey,
   thumbnailDataUri,
   listAddressBookPeople,
+  readAddressBookCardById,
   normalizeSourceId,
+  formatPostalAddress,
+  queryPostalAddressRows,
 };

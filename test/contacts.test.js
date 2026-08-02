@@ -21,6 +21,9 @@ const {
   externalImagePath,
   readPhotoBytes,
   normalizeSourceId,
+  formatPostalAddress,
+  listAddressBookPeople,
+  readAddressBookCardById,
 } = require('../src/contacts');
 
 // A tiny valid 8×8 JPEG (matches the pipeline fixture's likeness) so the sips path can turn a
@@ -194,4 +197,257 @@ test('a contact with a 0x02 external-reference likeness produces a real photo da
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+// --- postal-address compose (ZABCDPOSTALADDRESS → mailingAddress) ------------------------------
+// Desktop used to import NO postal address, so desktop-imported friends had no geocodable home. The
+// helper now composes each card's structured street/city/state/zip/country into one mailingAddress
+// line, byte-identical to the phone importer's `formatDeviceAddress`, so a desktop-imported friend
+// can appear in the Where "Friends here" roster. `formatPostalAddress` is the small pure formatter.
+
+test('formatPostalAddress composes a full address (street, city, region+postal, country)', () => {
+  const line = formatPostalAddress({
+    street: '100 Main St',
+    city: 'Vancouver',
+    region: 'BC',
+    postalCode: 'V6B 1A1',
+    country: 'Canada',
+  });
+
+  assert.equal(line, '100 Main St, Vancouver, BC V6B 1A1, Canada');
+});
+
+test('formatPostalAddress joins region and postal code with a single space', () => {
+  const line = formatPostalAddress({ region: 'BC', postalCode: 'V6B 1A1' });
+
+  assert.equal(line, 'BC V6B 1A1');
+});
+
+test('formatPostalAddress skips empty parts — city-only yields just the city', () => {
+  const cityOnly = formatPostalAddress({ city: 'Whistler' });
+  const streetOnly = formatPostalAddress({ street: '8999B Trudys Landing' });
+
+  assert.equal(cityOnly, 'Whistler');
+  assert.equal(streetOnly, '8999B Trudys Landing');
+});
+
+test('formatPostalAddress collapses internal whitespace/newlines and trims', () => {
+  const line = formatPostalAddress({ street: '  100   Main\nSt ', city: ' Vancouver ' });
+
+  assert.equal(line, '100 Main St, Vancouver');
+});
+
+test('formatPostalAddress returns "" for null / all-empty / non-string components', () => {
+  assert.equal(formatPostalAddress(null), '');
+  assert.equal(formatPostalAddress(undefined), '');
+  assert.equal(formatPostalAddress({}), '');
+  assert.equal(formatPostalAddress({ street: '   ', city: '' }), '');
+  assert.equal(formatPostalAddress({ street: 42, city: null }), '');
+});
+
+// --- DB-backed end-to-end: listAddressBookPeople surfaces mailingAddress -----------------------
+// These build a tiny REAL AddressBook DB and drive it through listAddressBookPeople. They need the
+// native better-sqlite3 driver; in an environment whose prebuilt binary doesn't match the running
+// Node ABI they fail with ERR_DLOPEN_FAILED — the SAME pre-existing failure the fixture-backed
+// pipeline/desktop suites hit, expected and not a regression from this change. better-sqlite3 is
+// required LAZILY inside the builder so every pure test above always runs regardless.
+
+/**
+ * Build a throwaway AddressBook DB. `records` is a list of
+ * { pk, first, last, postal? } and `postalTable` controls whether ZABCDPOSTALADDRESS exists at all
+ * (false exercises the missing-table graceful degradation). Returns the db path (in a temp dir the
+ * caller removes).
+ */
+function buildAddressDb({ postalTable = true, records = [] } = {}) {
+  const Database = require('better-sqlite3');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dunbar-ab-postal-'));
+  const dbPath = path.join(dir, 'AddressBook-v22.abcddb');
+  const db = new Database(dbPath);
+  try {
+    db.exec(
+      'CREATE TABLE ZABCDRECORD (Z_PK INTEGER PRIMARY KEY, ZUNIQUEID TEXT, ZFIRSTNAME TEXT, ZLASTNAME TEXT, ZORGANIZATION TEXT, ZNICKNAME TEXT, ZTHUMBNAILIMAGEDATA BLOB, ZIMAGEDATA BLOB);' +
+        'CREATE TABLE ZABCDPHONENUMBER (Z_PK INTEGER PRIMARY KEY, ZOWNER INTEGER, ZFULLNUMBER TEXT);' +
+        'CREATE TABLE ZABCDEMAILADDRESS (Z_PK INTEGER PRIMARY KEY, ZOWNER INTEGER, ZADDRESS TEXT);' +
+        (postalTable
+          ? 'CREATE TABLE ZABCDPOSTALADDRESS (Z_PK INTEGER PRIMARY KEY, ZOWNER INTEGER, ZSTREET TEXT, ZCITY TEXT, ZSTATE TEXT, ZZIPCODE TEXT, ZCOUNTRYNAME TEXT);'
+          : ''),
+    );
+    const insRec = db.prepare(
+      'INSERT INTO ZABCDRECORD (Z_PK, ZUNIQUEID, ZFIRSTNAME, ZLASTNAME) VALUES (?, ?, ?, ?)',
+    );
+    const insAddr = postalTable
+      ? db.prepare(
+          'INSERT INTO ZABCDPOSTALADDRESS (ZOWNER, ZSTREET, ZCITY, ZSTATE, ZZIPCODE, ZCOUNTRYNAME) VALUES (?, ?, ?, ?, ?, ?)',
+        )
+      : null;
+    for (const r of records) {
+      insRec.run(r.pk, r.uniqueId ?? null, r.first ?? null, r.last ?? null);
+      if (insAddr && r.postal) {
+        const a = r.postal;
+        insAddr.run(r.pk, a.street ?? null, a.city ?? null, a.state ?? null, a.zip ?? null, a.country ?? null);
+      }
+    }
+  } finally {
+    db.close();
+  }
+  return { dir, dbPath };
+}
+
+test('listAddressBookPeople composes a card FULL postal address into mailingAddress', () => {
+  const { dir, dbPath } = buildAddressDb({
+    records: [
+      {
+        pk: 1,
+        first: 'Alice',
+        last: 'Anderson',
+        postal: { street: '100 Main St', city: 'Vancouver', state: 'BC', zip: 'V6B 1A1', country: 'Canada' },
+      },
+    ],
+  });
+  try {
+    const people = listAddressBookPeople([dbPath]);
+
+    assert.equal(people.length, 1);
+    assert.equal(people[0].name, 'Alice Anderson');
+    assert.equal(people[0].mailingAddress, '100 Main St, Vancouver, BC V6B 1A1, Canada');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('listAddressBookPeople composes a PARTIAL (city-only) postal address', () => {
+  const { dir, dbPath } = buildAddressDb({
+    records: [{ pk: 1, first: 'Cara', last: 'City', postal: { city: 'Whistler' } }],
+  });
+  try {
+    const people = listAddressBookPeople([dbPath]);
+
+    assert.equal(people[0].mailingAddress, 'Whistler');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('listAddressBookPeople emits an empty mailingAddress for a card with no postal row', () => {
+  const { dir, dbPath } = buildAddressDb({
+    records: [{ pk: 1, first: 'Bob', last: 'Brown' }],
+  });
+  try {
+    const people = listAddressBookPeople([dbPath]);
+
+    assert.equal(people.length, 1);
+    assert.equal(people[0].mailingAddress, '');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('listAddressBookPeople degrades gracefully (empty mailingAddress, person still emitted) when ZABCDPOSTALADDRESS is ABSENT', () => {
+  const { dir, dbPath } = buildAddressDb({
+    postalTable: false,
+    records: [{ pk: 1, first: 'Dana', last: 'Doe' }],
+  });
+  try {
+    const people = listAddressBookPeople([dbPath]);
+
+    // The missing table must NOT drop the whole address book: Dana is still emitted, just addressless.
+    assert.equal(people.length, 1);
+    assert.equal(people[0].name, 'Dana Doe');
+    assert.equal(people[0].mailingAddress, '');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- Photo-free / single-card fast reader (Contacts write-back hot path) ------------------------
+// These prove the two changes that keep write-back OFF the main event loop: `withPhotos:false`
+// suppresses the per-card `sips` thumbnail spawn, and readAddressBookCardById does a scoped,
+// photo-free point lookup by ZUNIQUEID. Same better-sqlite3 ABI caveat as the postal tests above.
+
+/**
+ * Build a throwaway AddressBook DB with full contact detail (phone/email/postal + an embedded
+ * likeness) for a single card so the fast reader and the photo-skip option can be exercised.
+ */
+function buildRichAddressDb({ uniqueId = 'CARD-UUID-1:ABPerson', withPhoto = true } = {}) {
+  const Database = require('better-sqlite3');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dunbar-ab-rich-'));
+  const dbPath = path.join(dir, 'AddressBook-v22.abcddb');
+  const db = new Database(dbPath);
+  try {
+    db.exec(
+      'CREATE TABLE ZABCDRECORD (Z_PK INTEGER PRIMARY KEY, ZUNIQUEID TEXT, ZFIRSTNAME TEXT, ZLASTNAME TEXT, ZORGANIZATION TEXT, ZNICKNAME TEXT, ZTHUMBNAILIMAGEDATA BLOB, ZIMAGEDATA BLOB);' +
+        'CREATE TABLE ZABCDPHONENUMBER (Z_PK INTEGER PRIMARY KEY, ZOWNER INTEGER, ZFULLNUMBER TEXT);' +
+        'CREATE TABLE ZABCDEMAILADDRESS (Z_PK INTEGER PRIMARY KEY, ZOWNER INTEGER, ZADDRESS TEXT);' +
+        'CREATE TABLE ZABCDPOSTALADDRESS (Z_PK INTEGER PRIMARY KEY, ZOWNER INTEGER, ZSTREET TEXT, ZCITY TEXT, ZSTATE TEXT, ZZIPCODE TEXT, ZCOUNTRYNAME TEXT);',
+    );
+    db.prepare(
+      'INSERT INTO ZABCDRECORD (Z_PK, ZUNIQUEID, ZFIRSTNAME, ZLASTNAME) VALUES (1, ?, ?, ?)',
+    ).run(uniqueId, 'Fiona', 'Fast');
+    db.prepare('INSERT INTO ZABCDPHONENUMBER (Z_PK, ZOWNER, ZFULLNUMBER) VALUES (1, 1, ?)').run(
+      '(555) 777-8888',
+    );
+    db.prepare('INSERT INTO ZABCDEMAILADDRESS (Z_PK, ZOWNER, ZADDRESS) VALUES (1, 1, ?)').run(
+      'Fiona@Example.com',
+    );
+    db.prepare(
+      'INSERT INTO ZABCDPOSTALADDRESS (Z_PK, ZOWNER, ZSTREET, ZCITY, ZSTATE, ZZIPCODE, ZCOUNTRYNAME) VALUES (1, 1, ?, ?, ?, ?, ?)',
+    ).run('200 Oak Ave', 'Victoria', 'BC', 'V8W 1A1', 'Canada');
+    if (withPhoto) {
+      const jpeg = Buffer.from(TINY_JPEG_BASE64, 'base64');
+      const blob = Buffer.concat([Buffer.from([0x01]), jpeg]); // 0x01 = embedded-inline tag
+      db.prepare('UPDATE ZABCDRECORD SET ZTHUMBNAILIMAGEDATA = ? WHERE Z_PK = 1').run(blob);
+    }
+  } finally {
+    db.close();
+  }
+  return { dir, dbPath };
+}
+
+test('listAddressBookPeople({ withPhotos:false }) suppresses the sips photo (no thumbnail spawn)', () => {
+  const { dir, dbPath } = buildRichAddressDb({ withPhoto: true });
+  try {
+    const people = listAddressBookPeople([dbPath], { withPhotos: false });
+
+    assert.equal(people.length, 1);
+    assert.equal(people[0].name, 'Fiona Fast');
+    assert.equal(people[0].photo, '', 'withPhotos:false must skip the sips downscale entirely');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readAddressBookCardById returns the scoped card by ZUNIQUEID (photo-free)', () => {
+  const { dir, dbPath } = buildRichAddressDb({ uniqueId: 'CARD-UUID-1:ABPerson', withPhoto: true });
+  try {
+    const card = readAddressBookCardById('CARD-UUID-1:ABPerson', [dbPath]);
+
+    assert.ok(card, 'the card should be found by its stable id');
+    assert.equal(card.name, 'Fiona Fast');
+    assert.equal(card.email, 'fiona@example.com'); // normalized (lowercased)
+    assert.equal(card.mailingAddress, '200 Oak Ave, Victoria, BC V8W 1A1, Canada');
+    assert.equal(card.contactId, 'CARD-UUID-1:ABPerson');
+    assert.ok(card.phone.includes('5557778888') || card.phone.includes('555'), 'phone surfaced');
+    assert.strictEqual('photo' in card, false, 'the fast reader never carries a photo field');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readAddressBookCardById returns null for an unknown id', () => {
+  const { dir, dbPath } = buildRichAddressDb({ uniqueId: 'CARD-UUID-1:ABPerson' });
+  try {
+    const card = readAddressBookCardById('NOPE-UUID:ABPerson', [dbPath]);
+
+    assert.strictEqual(card, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readAddressBookCardById returns null for an empty/missing id (no scan)', () => {
+  const cardEmpty = readAddressBookCardById('', ['/nonexistent/AddressBook-v22.abcddb']);
+  const cardNull = readAddressBookCardById(null, ['/nonexistent/AddressBook-v22.abcddb']);
+
+  assert.strictEqual(cardEmpty, null);
+  assert.strictEqual(cardNull, null);
 });

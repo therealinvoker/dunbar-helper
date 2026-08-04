@@ -18,6 +18,8 @@
 const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
+const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
 
 const { openReadonly } = require('../sqlite');
 const {
@@ -40,6 +42,11 @@ const DEFAULT_THREAD_LIMIT = 80; // timeline items returned per page (window siz
 // large photo from bloating the IPC payload / renderer memory; oversized files are skipped (the row
 // still shows its text). 3 MB comfortably covers a shared JPEG/PNG while bounding the worst case.
 const DEFAULT_MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024;
+// Longest edge (px) we downscale a transcoded HEIC/HEIF photo to. iPhone HEIC originals are large
+// (12MP+), and a full-res JPEG would blow past DEFAULT_MAX_ATTACHMENT_BYTES and get skipped — so we
+// bound the dimensions while re-encoding. 2000px is plenty for a conversation image and keeps the
+// resulting JPEG comfortably inside the byte ceiling.
+const HEIC_TRANSCODE_MAX_EDGE_PX = 2000;
 
 /**
  * PURE: merge any number of per-source item lists into ONE list sorted ASCENDING by time (oldest
@@ -202,12 +209,18 @@ function resolveAttachmentPath(filename) {
 }
 
 /**
- * PURE: for a chat.db attachment row, return `{ mime }` when it is a WEB-RENDERABLE image (jpeg / png
- * / gif / webp) — the formats a Chromium renderer can display inline — else null. The mime is resolved
- * from `mime_type`, then the Apple `uti`, then the filename extension (first hit wins). HEIC/HEIF (the
- * iPhone default) is intentionally NOT matched: it does not render in the renderer without conversion,
- * so a HEIC-only message stays text/omitted rather than showing a broken image (a documented
- * follow-up). Never throws on odd input.
+ * PURE: classify a chat.db attachment row as a renderable image, or null when it isn't one.
+ *
+ * Two kinds of hit:
+ *   * a DIRECT web-renderable image (jpeg / png / gif / webp) → `{ mime }` (the Chromium renderer
+ *     displays these inline as-is);
+ *   * a HEIC/HEIF/HEICS image (the iPhone default) → `{ mime: 'image/jpeg', transcode: true }`. HEIC
+ *     does NOT render in Chromium, so the encoder transcodes it to JPEG via `sips` before building
+ *     the `data:` URI (see {@link transcodeHeicToJpeg}); the reported mime is the POST-transcode
+ *     JPEG so the app renders `data:image/jpeg`.
+ *
+ * The type is resolved from `mime_type`, then the Apple `uti`, then the filename extension (first hit
+ * wins). Never throws on odd input.
  */
 function imageAttachmentMime(row) {
   const mime = String((row && row.mime) || '').toLowerCase().trim();
@@ -231,6 +244,19 @@ function imageAttachmentMime(row) {
   if (/\.png$/.test(name)) return { mime: 'image/png' };
   if (/\.gif$/.test(name)) return { mime: 'image/gif' };
   if (/\.webp$/.test(name)) return { mime: 'image/webp' };
+
+  // HEIC/HEIF/HEICS (iPhone's default photo format, the bulk of shared photos) can't render in the
+  // renderer — flag it for `sips` JPEG transcoding so the bubble shows a picture instead of a blank.
+  const heicMime =
+    normMime === 'image/heic' ||
+    normMime === 'image/heif' ||
+    normMime === 'image/heic-sequence' ||
+    normMime === 'image/heif-sequence';
+  const heicUti =
+    uti === 'public.heic' || uti === 'public.heif' || uti === 'public.heics' || uti === 'public.heifs';
+  const heicName = /\.hei[cf]s?$/.test(name);
+  if (heicMime || heicUti || heicName) return { mime: 'image/jpeg', transcode: true };
+
   return null;
 }
 
@@ -279,25 +305,83 @@ function readImageAttachmentRefs(db, messageRowIds) {
     if (!filePath) continue;
     const mid = Number(row.message_id);
     if (!byMessage.has(mid)) byMessage.set(mid, []);
-    byMessage.get(mid).push({ path: filePath, mime: info.mime });
+    // Carry the `transcode` flag so the (bounded, paged) encoder knows to run `sips` for a HEIC/HEIF
+    // source before base64-encoding; direct-renderable images leave it falsy and read straight through.
+    byMessage.get(mid).push({ path: filePath, mime: info.mime, transcode: !!info.transcode });
   }
   return byMessage;
 }
 
 /**
+ * Transcode a HEIC/HEIF/HEICS source file to JPEG bytes with macOS `sips` (always present on darwin,
+ * the only platform this helper runs on), downscaling to `maxEdgePx` so a 12MP iPhone original doesn't
+ * exceed the byte ceiling. Writes the JPEG to a temp file, reads it back, and ALWAYS cleans the temp
+ * file up. Best-effort: returns the JPEG Buffer, or null when `sips` is unavailable/fails, the source
+ * can't be read, or the result is empty/oversized — so a bad photo just drops rather than crashing.
+ * The `sips` / fs seams are injected (default the real ones) so this unit-tests without spawning sips.
+ *
+ * @returns {Buffer|null}
+ */
+function transcodeHeicToJpeg(
+  srcPath,
+  {
+    execFile = execFileSync,
+    readFile = fs.readFileSync,
+    statSync = fs.statSync,
+    rm = fs.rmSync,
+    maxBytes = DEFAULT_MAX_ATTACHMENT_BYTES,
+    maxEdgePx = HEIC_TRANSCODE_MAX_EDGE_PX,
+  } = {},
+) {
+  if (!srcPath) return null;
+  const id = crypto.randomBytes(8).toString('hex');
+  const outPath = path.join(os.tmpdir(), `dunbar-thread-heic-${id}.jpg`);
+  try {
+    execFile('sips', ['-s', 'format', 'jpeg', '-Z', String(maxEdgePx), srcPath, '--out', outPath], {
+      stdio: 'ignore',
+    });
+    const stat = statSync(outPath);
+    if (stat && Number.isFinite(stat.size) && stat.size > maxBytes) return null;
+    const buf = readFile(outPath);
+    const out = Buffer.isBuffer(buf) ? buf : Buffer.from(buf || '');
+    return out.length ? out : null;
+  } catch {
+    return null; // sips missing / conversion failed / unreadable source → skip this image, never throw
+  } finally {
+    try {
+      rm(outPath, { force: true });
+    } catch {
+      /* best-effort temp cleanup */
+    }
+  }
+}
+
+/**
  * Read + base64-encode ONE image attachment ref into a CSP-safe `data:` URI, or null when it can't be
- * loaded (missing/purged file, or larger than `maxBytes`). Best-effort per file — a failure just drops
- * that image. `readFile` / `statSync` are injected (default the real fs) so this unit-tests without
- * touching disk.
+ * loaded (missing/purged file, or larger than `maxBytes`). A HEIC/HEIF ref (`ref.transcode`) is first
+ * converted to JPEG via `sips` (see {@link transcodeHeicToJpeg}); a direct-renderable image is read
+ * straight off disk. Best-effort per file — a failure just drops that image. `readFile` / `statSync` /
+ * `transcodeToJpeg` are injected (default the real fs / sips) so this unit-tests without touching disk.
  *
  * @returns {{ url: string }|null}
  */
-function encodeImageAttachment(ref, { readFile = fs.readFileSync, statSync = fs.statSync, maxBytes = DEFAULT_MAX_ATTACHMENT_BYTES } = {}) {
+function encodeImageAttachment(
+  ref,
+  { readFile = fs.readFileSync, statSync = fs.statSync, maxBytes = DEFAULT_MAX_ATTACHMENT_BYTES, transcodeToJpeg = transcodeHeicToJpeg } = {},
+) {
   if (!ref || !ref.path || !ref.mime) return null;
   try {
-    const stat = statSync(ref.path);
-    if (stat && Number.isFinite(stat.size) && stat.size > maxBytes) return null;
-    const buf = readFile(ref.path);
+    let buf;
+    if (ref.transcode) {
+      // HEIC/HEIF → JPEG (bounded + size-capped inside the transcoder). `ref.mime` is already the
+      // post-transcode 'image/jpeg', so the emitted `data:` URI is renderable.
+      buf = transcodeToJpeg(ref.path, { maxBytes });
+      if (!buf) return null;
+    } else {
+      const stat = statSync(ref.path);
+      if (stat && Number.isFinite(stat.size) && stat.size > maxBytes) return null;
+      buf = readFile(ref.path);
+    }
     const base64 = Buffer.isBuffer(buf) ? buf.toString('base64') : Buffer.from(buf).toString('base64');
     if (!base64) return null;
     if (Buffer.byteLength(base64, 'utf8') > maxBytes * 2) return null; // guard when statSync under-reports
@@ -460,6 +544,9 @@ function getCombinedThread(opts) {
     readAttachmentFile,
     statAttachmentFile,
     maxAttachmentBytes = DEFAULT_MAX_ATTACHMENT_BYTES,
+    // Injected HEIC/HEIF → JPEG transcoder (default the real `sips`-backed one). Kept injectable so
+    // the whole HEIC photo path unit-tests with a fake and no `sips` spawn / disk access.
+    transcodeAttachment,
   } = opts || {};
 
   const cutoff = dateToMacSeconds(new Date(now.getTime() - lookbackDays * 86_400_000));
@@ -555,6 +642,7 @@ function getCombinedThread(opts) {
       readFile: readAttachmentFile,
       statSync: statAttachmentFile,
       maxBytes: maxAttachmentBytes,
+      transcodeToJpeg: transcodeAttachment,
     });
 
     const hasMore = hasOlder || messagesCapped || whatsappCapped;
@@ -586,6 +674,7 @@ module.exports = {
   imageAttachmentMime,
   buildAttachmentQuery,
   readImageAttachmentRefs,
+  transcodeHeicToJpeg,
   encodeImageAttachment,
   enrichPageAttachments,
   DEFAULT_THREAD_LOOKBACK_DAYS,

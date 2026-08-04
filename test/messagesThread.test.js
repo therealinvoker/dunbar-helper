@@ -19,6 +19,7 @@ const {
   buildMessagesSenderIndex,
   imageAttachmentMime,
   readImageAttachmentRefs,
+  transcodeHeicToJpeg,
   encodeImageAttachment,
   enrichPageAttachments,
 } = require('../src/sources/messagesThread');
@@ -303,7 +304,7 @@ test('getCombinedThread zeroes in on a deep-linked GROUP message (clicked search
 
 // ── inline image attachments ──────────────────────────────────────────────────────────────────
 
-test('imageAttachmentMime resolves web-renderable images (mime / uti / extension) and skips HEIC', () => {
+test('imageAttachmentMime resolves web-renderable images (mime / uti / extension) directly', () => {
   assert.deepEqual(imageAttachmentMime({ mime: 'image/jpeg' }), { mime: 'image/jpeg' });
   assert.deepEqual(imageAttachmentMime({ mime: 'image/jpg' }), { mime: 'image/jpeg' }); // normalized
   assert.deepEqual(imageAttachmentMime({ mime: 'image/png' }), { mime: 'image/png' });
@@ -311,10 +312,101 @@ test('imageAttachmentMime resolves web-renderable images (mime / uti / extension
   assert.deepEqual(imageAttachmentMime({ uti: 'com.compuserve.gif' }), { mime: 'image/gif' });
   assert.deepEqual(imageAttachmentMime({ filename: '~/x/IMG_1.WEBP' }), { mime: 'image/webp' });
   assert.deepEqual(imageAttachmentMime({ transfer_name: 'sunset.JPG' }), { mime: 'image/jpeg' });
-  // HEIC/HEIF (iPhone default) don't render in Chromium → not matched, and non-images are ignored.
-  assert.equal(imageAttachmentMime({ mime: 'image/heic', uti: 'public.heic' }), null);
+  // Non-images are ignored.
   assert.equal(imageAttachmentMime({ mime: 'video/mp4' }), null);
   assert.equal(imageAttachmentMime({}), null);
+});
+
+test('imageAttachmentMime flags HEIC/HEIF (iPhone default) for JPEG transcoding, by mime / uti / name', () => {
+  // The renderer can't display HEIC, so it's reported as post-transcode image/jpeg with transcode:true.
+  assert.deepEqual(imageAttachmentMime({ mime: 'image/heic', uti: 'public.heic' }), {
+    mime: 'image/jpeg',
+    transcode: true,
+  });
+  assert.deepEqual(imageAttachmentMime({ uti: 'public.heif' }), { mime: 'image/jpeg', transcode: true });
+  assert.deepEqual(imageAttachmentMime({ uti: 'public.heics' }), { mime: 'image/jpeg', transcode: true });
+  assert.deepEqual(imageAttachmentMime({ transfer_name: 'IMG_2043.HEIC' }), {
+    mime: 'image/jpeg',
+    transcode: true,
+  });
+  assert.deepEqual(imageAttachmentMime({ filename: '~/x/photo.heif' }), {
+    mime: 'image/jpeg',
+    transcode: true,
+  });
+});
+
+test('transcodeHeicToJpeg runs sips → JPEG bytes, size-caps, cleans up, and fails soft', () => {
+  const calls = [];
+  const removed = [];
+  const jpeg = Buffer.from('JPEGBYTES');
+
+  const buf = transcodeHeicToJpeg('/x/IMG.HEIC', {
+    execFile: (bin, args) => calls.push({ bin, args }),
+    statSync: () => ({ size: jpeg.length }),
+    readFile: () => jpeg,
+    rm: (p) => removed.push(p),
+  });
+
+  assert.deepEqual(buf, jpeg);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].bin, 'sips');
+  assert.ok(calls[0].args.includes('jpeg'), 'requests a jpeg re-encode');
+  assert.ok(calls[0].args.includes('-Z'), 'downscales the longest edge');
+  assert.equal(removed.length, 1, 'the temp file is always cleaned up');
+
+  // Oversized JPEG output → skipped (null), but the temp file is still cleaned up.
+  const removed2 = [];
+  const big = transcodeHeicToJpeg('/x/IMG.HEIC', {
+    execFile: () => {},
+    statSync: () => ({ size: 10 * 1024 * 1024 }),
+    readFile: () => Buffer.from('X'),
+    rm: (p) => removed2.push(p),
+    maxBytes: 3 * 1024 * 1024,
+  });
+  assert.equal(big, null);
+  assert.equal(removed2.length, 1);
+
+  // sips unavailable / conversion throws → null, never throws.
+  const failed = transcodeHeicToJpeg('/x/IMG.HEIC', {
+    execFile: () => {
+      throw new Error('sips: command not found');
+    },
+    statSync: () => ({ size: 1 }),
+    readFile: () => Buffer.from('X'),
+    rm: () => {},
+  });
+  assert.equal(failed, null);
+});
+
+test('encodeImageAttachment transcodes a HEIC ref to a data:image/jpeg URI, and falls back to null', () => {
+  const jpeg = Buffer.from('TRANSCODED');
+  const transcodeToJpeg = () => jpeg;
+
+  const ok = encodeImageAttachment(
+    { path: '/x/IMG.HEIC', mime: 'image/jpeg', transcode: true },
+    { transcodeToJpeg },
+  );
+  assert.equal(ok.url, `data:image/jpeg;base64,${jpeg.toString('base64')}`);
+
+  // Transcode failure (sips unavailable / bad photo) → the image is dropped, never throws.
+  const dropped = encodeImageAttachment(
+    { path: '/x/IMG.HEIC', mime: 'image/jpeg', transcode: true },
+    { transcodeToJpeg: () => null },
+  );
+  assert.equal(dropped, null);
+});
+
+test('enrichPageAttachments transcodes a HEIC ref on the paged window via the injected seam', () => {
+  const jpeg = Buffer.from('HEICJPEG');
+  const page = [
+    { id: 'messages:1', text: '', _imageRefs: [{ path: '/x/IMG.HEIC', mime: 'image/jpeg', transcode: true }] },
+  ];
+
+  enrichPageAttachments(page, { transcodeToJpeg: () => jpeg });
+
+  assert.equal(page[0].attachments.length, 1);
+  assert.equal(page[0].attachments[0].url, `data:image/jpeg;base64,${jpeg.toString('base64')}`);
+  assert.equal(page[0]._imageRefs, undefined);
 });
 
 test('readImageAttachmentRefs keeps only renderable images and never throws on a DB without the tables', () => {
@@ -417,4 +509,41 @@ test('getCombinedThread surfaces a media-only photo message with an inline data:
   assert.equal(photo.attachments.length, 1);
   assert.equal(photo.attachments[0].url, `data:image/png;base64,${Buffer.from('SKYPIXELS').toString('base64')}`);
   assert.equal(photo._imageRefs, undefined);
+});
+
+test('getCombinedThread renders a HEIC photo message by transcoding it to JPEG (end to end)', () => {
+  // A 1:1 chat (400) whose only message (rowid 40) is a HEIC photo — previously a blank bubble.
+  const MSG = { chat_id: 400, rowid: 40, text: '', attributed_body: null, handle_id: 1, is_from_me: 0, mac_seconds: 1700 };
+  const db = {
+    prepare(sql) {
+      return {
+        all() {
+          if (sql.includes('chat_message_join')) return [{ ...MSG }];
+          if (sql.includes('chat_handle_join')) return [{ chat_id: 400, handle_id: 1 }];
+          if (sql.includes('FROM handle')) return [{ rowid: 1, handle: '+16045551234' }];
+          if (sql.includes('FROM chat')) return [{ rowid: 400, display_name: null }];
+          if (sql.includes('message_attachment_join')) {
+            return [{ message_id: 40, filename: '~/Attachments/IMG_9.HEIC', mime: 'image/heic', uti: 'public.heic', transfer_name: 'IMG_9.HEIC' }];
+          }
+          return [];
+        },
+      };
+    },
+  };
+
+  const jpeg = Buffer.from('HEICtoJPEG');
+  const result = getCombinedThread({
+    db,
+    whatsappAvailable: false,
+    contact: CONTACT,
+    contacts: CONTACTS,
+    // Inject the transcoder so no real `sips` runs; the direct-read seams are unused for a HEIC ref.
+    transcodeAttachment: () => jpeg,
+  });
+
+  assert.equal(result.items.length, 1, 'the HEIC photo message is kept, not skipped');
+  const photo = result.items[0];
+  assert.equal(photo.id, 'messages:40');
+  assert.equal(photo.attachments.length, 1);
+  assert.equal(photo.attachments[0].url, `data:image/jpeg;base64,${jpeg.toString('base64')}`);
 });

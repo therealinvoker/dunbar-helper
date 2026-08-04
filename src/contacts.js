@@ -164,6 +164,38 @@ function contactPhotoDataUri(contact) {
   return contact._photo;
 }
 
+/**
+ * A CHEAP, stable content key for a contact's likeness, used by the desktop self-update poll to detect
+ * when a friend's Apple Contacts photo/poster actually CHANGES (not just appears/disappears). Unlike a
+ * full read+encode, this stays cheap enough to compute every poll pass:
+ *   * inline bytes (0x01 card) → a sha1 of the (already-in-memory) blob;
+ *   * an external file reference (0x02 card, a path string) → a sha1 of `path:size:mtime` via a single
+ *     `stat` (no full-file read); if the file can't be stat'd, the path alone (so a moved file still
+ *     reads as "changed");
+ *   * no likeness → '' (empty key).
+ * Any change to the underlying image yields a different key; an unchanged image yields the same key,
+ * so the poll only fetches + transcodes the actual bytes when the key moved. The `stat` seam is
+ * injected (default the real fs) so it unit-tests without touching disk. Never throws.
+ *
+ * @param {Buffer|string|null} photoBlob  inline bytes (Buffer) or external file path (string), as
+ *   produced by {@link collectAddressBookRecords}.
+ * @returns {string} a short content key (or '' when there's no photo)
+ */
+function contactPhotoContentKey(photoBlob, { statSync = fs.statSync } = {}) {
+  if (!photoBlob) return '';
+  const sha1 = (value) => crypto.createHash('sha1').update(value).digest('hex');
+  if (Buffer.isBuffer(photoBlob)) return photoBlob.length ? `b:${sha1(photoBlob)}` : '';
+  const p = String(photoBlob);
+  try {
+    const stat = statSync(p);
+    const size = stat && Number.isFinite(stat.size) ? stat.size : 0;
+    const mtime = stat && Number.isFinite(stat.mtimeMs) ? Math.round(stat.mtimeMs) : 0;
+    return `f:${sha1(`${p}:${size}:${mtime}`)}`;
+  } catch {
+    return `f:${sha1(p)}`; // unreadable/missing → key off the path so a later real read still differs
+  }
+}
+
 /** Minimal glob matcher supporting a single `*` segment, mirroring the Python glob patterns. */
 function globPaths(pattern) {
   // Split into fixed prefix dir + the segment containing `*` + fixed suffix segments.
@@ -689,6 +721,7 @@ module.exports = {
   collectAddressBookRecords,
   ADDRESSBOOK_DIR,
   contactPhotoDataUri,
+  contactPhotoContentKey,
   embeddedImageBytes,
   externalImageUuid,
   externalImagePath,

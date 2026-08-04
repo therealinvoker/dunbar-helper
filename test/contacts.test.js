@@ -17,6 +17,7 @@ const crypto = require('node:crypto');
 const {
   indexContactByKey,
   contactPhotoDataUri,
+  contactPhotoContentKey,
   externalImageUuid,
   externalImagePath,
   readPhotoBytes,
@@ -36,6 +37,39 @@ const makeContact = (contactKey, displayName, withPhoto) => ({
   contactKey,
   displayName,
   photoBlob: withPhoto ? Buffer.from(TINY_JPEG_BASE64, 'base64') : null,
+});
+
+test('contactPhotoContentKey detects photo changes cheaply (inline bytes, external file, none)', () => {
+  // No likeness → empty key.
+  assert.equal(contactPhotoContentKey(null), '');
+  assert.equal(contactPhotoContentKey(Buffer.alloc(0)), '');
+
+  // Inline bytes → a stable `b:` key; a DIFFERENT image → a different key; the SAME bytes → the same.
+  const a = contactPhotoContentKey(Buffer.from('IMAGE-A'));
+  const aAgain = contactPhotoContentKey(Buffer.from('IMAGE-A'));
+  const b = contactPhotoContentKey(Buffer.from('IMAGE-B'));
+  assert.match(a, /^b:[0-9a-f]{40}$/);
+  assert.equal(a, aAgain, 'unchanged inline bytes yield the same key (no spurious change)');
+  assert.notEqual(a, b, 'different inline bytes yield a different key (change detected)');
+
+  // External file reference → keyed off path:size:mtime via a single stat (no full read). A replaced
+  // file (same path, new size/mtime) yields a different key → a poster swap is detected.
+  const statV1 = () => ({ size: 1000, mtimeMs: 111 });
+  const statV2 = () => ({ size: 2048, mtimeMs: 222 });
+  const f1 = contactPhotoContentKey('/ext/AB.jpg', { statSync: statV1 });
+  const f1Again = contactPhotoContentKey('/ext/AB.jpg', { statSync: statV1 });
+  const f2 = contactPhotoContentKey('/ext/AB.jpg', { statSync: statV2 });
+  assert.match(f1, /^f:[0-9a-f]{40}$/);
+  assert.equal(f1, f1Again);
+  assert.notEqual(f1, f2, 'a replaced external poster (new size/mtime) is detected as a change');
+
+  // An unreadable external file falls back to a path-only key (still stable, never throws).
+  const missing = contactPhotoContentKey('/ext/gone.jpg', {
+    statSync: () => {
+      throw new Error('ENOENT');
+    },
+  });
+  assert.match(missing, /^f:[0-9a-f]{40}$/);
 });
 
 test('indexes an absent key and returns the stored contact', () => {

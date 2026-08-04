@@ -17,6 +17,10 @@ const {
   resolveMessagesChatIds,
   buildChatMeta,
   buildMessagesSenderIndex,
+  imageAttachmentMime,
+  readImageAttachmentRefs,
+  encodeImageAttachment,
+  enrichPageAttachments,
 } = require('../src/sources/messagesThread');
 
 const CONTACT = { personId: 'p-alice', name: 'Alice', values: ['+16045551234'] };
@@ -295,4 +299,122 @@ test('getCombinedThread zeroes in on a deep-linked GROUP message (clicked search
   assert.equal(focus.isGroup, true);
   assert.equal(focus.chatName, 'Weekend Trip');
   assert.equal(focus.senderName, '+15558887777');
+});
+
+// ── inline image attachments ──────────────────────────────────────────────────────────────────
+
+test('imageAttachmentMime resolves web-renderable images (mime / uti / extension) and skips HEIC', () => {
+  assert.deepEqual(imageAttachmentMime({ mime: 'image/jpeg' }), { mime: 'image/jpeg' });
+  assert.deepEqual(imageAttachmentMime({ mime: 'image/jpg' }), { mime: 'image/jpeg' }); // normalized
+  assert.deepEqual(imageAttachmentMime({ mime: 'image/png' }), { mime: 'image/png' });
+  assert.deepEqual(imageAttachmentMime({ uti: 'public.png' }), { mime: 'image/png' });
+  assert.deepEqual(imageAttachmentMime({ uti: 'com.compuserve.gif' }), { mime: 'image/gif' });
+  assert.deepEqual(imageAttachmentMime({ filename: '~/x/IMG_1.WEBP' }), { mime: 'image/webp' });
+  assert.deepEqual(imageAttachmentMime({ transfer_name: 'sunset.JPG' }), { mime: 'image/jpeg' });
+  // HEIC/HEIF (iPhone default) don't render in Chromium → not matched, and non-images are ignored.
+  assert.equal(imageAttachmentMime({ mime: 'image/heic', uti: 'public.heic' }), null);
+  assert.equal(imageAttachmentMime({ mime: 'video/mp4' }), null);
+  assert.equal(imageAttachmentMime({}), null);
+});
+
+test('readImageAttachmentRefs keeps only renderable images and never throws on a DB without the tables', () => {
+  const db = {
+    prepare(sql) {
+      assert.ok(sql.includes('message_attachment_join'), 'queries the attachment join');
+      return {
+        all: () => [
+          { message_id: 91, filename: '~/Library/Messages/Attachments/a/pic.png', mime: 'image/png', uti: null, transfer_name: 'pic.png' },
+          { message_id: 91, filename: '/tmp/clip.mov', mime: 'video/quicktime', uti: 'com.apple.quicktime-movie', transfer_name: 'clip.mov' }, // not an image
+          { message_id: 92, filename: '/tmp/photo.jpg', mime: 'image/jpeg', uti: null, transfer_name: 'photo.jpg' },
+        ],
+      };
+    },
+  };
+
+  const refs = readImageAttachmentRefs(db, [91, 92, 91]); // duplicate id is de-duped
+
+  assert.equal(refs.get(91).length, 1); // the .mov is dropped
+  assert.equal(refs.get(91)[0].mime, 'image/png');
+  assert.ok(refs.get(91)[0].path.endsWith('/pic.png'));
+  assert.equal(refs.get(92)[0].mime, 'image/jpeg');
+
+  // A handle whose attachment tables are missing degrades to an empty map (never throws).
+  const throwingDb = { prepare() { throw new Error('no such table: attachment'); } };
+  assert.equal(readImageAttachmentRefs(throwingDb, [1]).size, 0);
+  assert.equal(readImageAttachmentRefs(db, []).size, 0); // no ids → no query
+});
+
+test('encodeImageAttachment builds a data: URI, skips oversized files, and swallows read errors', () => {
+  const readFile = () => Buffer.from('PNGDATA');
+  const statSync = () => ({ size: 7 });
+
+  const ok = encodeImageAttachment({ path: '/x/pic.png', mime: 'image/png' }, { readFile, statSync });
+  assert.equal(ok.url, `data:image/png;base64,${Buffer.from('PNGDATA').toString('base64')}`);
+
+  // Oversized → skipped (null), leaving the row to render as text only.
+  const big = encodeImageAttachment(
+    { path: '/x/huge.jpg', mime: 'image/jpeg' },
+    { readFile, statSync: () => ({ size: 10 * 1024 * 1024 }), maxBytes: 3 * 1024 * 1024 },
+  );
+  assert.equal(big, null);
+
+  // A missing/purged file → null, never throws.
+  const missing = encodeImageAttachment(
+    { path: '/x/gone.png', mime: 'image/png' },
+    { readFile: () => { throw new Error('ENOENT'); }, statSync: () => ({ size: 5 }) },
+  );
+  assert.equal(missing, null);
+});
+
+test('enrichPageAttachments encodes paged items in place and strips the internal refs', () => {
+  const page = [
+    { id: 'messages:1', text: 'hi' }, // no images
+    { id: 'messages:2', text: '', _imageRefs: [{ path: '/x/pic.png', mime: 'image/png' }] },
+  ];
+
+  enrichPageAttachments(page, { readFile: () => Buffer.from('IMG'), statSync: () => ({ size: 3 }) });
+
+  assert.equal(page[0].attachments, undefined);
+  assert.equal(page[0]._imageRefs, undefined);
+  assert.equal(page[1].attachments.length, 1);
+  assert.equal(page[1].attachments[0].url, `data:image/png;base64,${Buffer.from('IMG').toString('base64')}`);
+  assert.equal(page[1]._imageRefs, undefined, 'internal refs never leak to the UI');
+});
+
+test('getCombinedThread surfaces a media-only photo message with an inline data: URI (end to end)', () => {
+  // A 1:1 chat (300) whose ONLY message (rowid 30) is a photo with NO text — previously skipped.
+  const MSG = { chat_id: 300, rowid: 30, text: '', attributed_body: null, handle_id: 1, is_from_me: 0, mac_seconds: 1600 };
+  const db = {
+    prepare(sql) {
+      return {
+        all() {
+          if (sql.includes('chat_message_join')) return [{ ...MSG }];
+          if (sql.includes('chat_handle_join')) return [{ chat_id: 300, handle_id: 1 }];
+          if (sql.includes('FROM handle')) return [{ rowid: 1, handle: '+16045551234' }];
+          if (sql.includes('FROM chat')) return [{ rowid: 300, display_name: null }];
+          if (sql.includes('message_attachment_join')) {
+            return [{ message_id: 30, filename: '~/Attachments/sky.png', mime: 'image/png', uti: null, transfer_name: 'sky.png' }];
+          }
+          return [];
+        },
+      };
+    },
+  };
+
+  const result = getCombinedThread({
+    db,
+    whatsappAvailable: false,
+    contact: CONTACT,
+    contacts: CONTACTS,
+    readAttachmentFile: () => Buffer.from('SKYPIXELS'),
+    statAttachmentFile: () => ({ size: 9 }),
+  });
+
+  assert.equal(result.items.length, 1, 'the photo-only message is kept, not skipped');
+  const photo = result.items[0];
+  assert.equal(photo.id, 'messages:30');
+  assert.equal(photo.text, ''); // media-only → empty text preserved
+  assert.equal(photo.attachments.length, 1);
+  assert.equal(photo.attachments[0].url, `data:image/png;base64,${Buffer.from('SKYPIXELS').toString('base64')}`);
+  assert.equal(photo._imageRefs, undefined);
 });

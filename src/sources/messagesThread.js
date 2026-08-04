@@ -15,6 +15,10 @@
 // WhatsApp is best-effort: if its store is unavailable (no handle / a read throws) the section
 // gracefully degrades to Messages-only and never errors.
 
+const os = require('node:os');
+const path = require('node:path');
+const fs = require('node:fs');
+
 const { openReadonly } = require('../sqlite');
 const {
   macAbsoluteToDate,
@@ -30,6 +34,12 @@ const { readWhatsAppThread } = require('./whatsapp');
 const DEFAULT_THREAD_LOOKBACK_DAYS = 1825; // ~5 years, matching the search reader
 const DEFAULT_THREAD_SCAN_LIMIT = 4000; // max rows examined PER SOURCE per page
 const DEFAULT_THREAD_LIMIT = 80; // timeline items returned per page (window size)
+// Per-image byte ceiling for the inline attachment thumbnails. Each image is read off disk and
+// base64-encoded into a CSP-safe `data:` URI (the same transport the desktop uses for contact-photo
+// avatars, since the renderer's `img-src 'self' data:` blocks `file://`). A ceiling keeps a single
+// large photo from bloating the IPC payload / renderer memory; oversized files are skipped (the row
+// still shows its text). 3 MB comfortably covers a shared JPEG/PNG while bounding the worst case.
+const DEFAULT_MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024;
 
 /**
  * PURE: merge any number of per-source item lists into ONE list sorted ASCENDING by time (oldest
@@ -182,13 +192,153 @@ function buildMessagesSenderIndex(handleRows, contacts) {
   return byHandleId;
 }
 
+/** Apple-attachment path → absolute path, expanding a leading `~` to the home directory. */
+function resolveAttachmentPath(filename) {
+  const f = String(filename == null ? '' : filename).trim();
+  if (!f) return '';
+  if (f === '~') return os.homedir();
+  if (f.startsWith('~/')) return path.join(os.homedir(), f.slice(2));
+  return f;
+}
+
+/**
+ * PURE: for a chat.db attachment row, return `{ mime }` when it is a WEB-RENDERABLE image (jpeg / png
+ * / gif / webp) — the formats a Chromium renderer can display inline — else null. The mime is resolved
+ * from `mime_type`, then the Apple `uti`, then the filename extension (first hit wins). HEIC/HEIF (the
+ * iPhone default) is intentionally NOT matched: it does not render in the renderer without conversion,
+ * so a HEIC-only message stays text/omitted rather than showing a broken image (a documented
+ * follow-up). Never throws on odd input.
+ */
+function imageAttachmentMime(row) {
+  const mime = String((row && row.mime) || '').toLowerCase().trim();
+  const uti = String((row && row.uti) || '').toLowerCase().trim();
+  const name = String((row && (row.transfer_name || row.filename)) || '').toLowerCase();
+
+  const normMime = mime === 'image/jpg' ? 'image/jpeg' : mime;
+  if (normMime === 'image/jpeg' || normMime === 'image/png' || normMime === 'image/gif' || normMime === 'image/webp') {
+    return { mime: normMime };
+  }
+  const utiMap = {
+    'public.jpeg': 'image/jpeg',
+    'public.jpg': 'image/jpeg',
+    'public.png': 'image/png',
+    'com.compuserve.gif': 'image/gif',
+    'public.webp': 'image/webp',
+    'org.webmproject.webp': 'image/webp',
+  };
+  if (utiMap[uti]) return { mime: utiMap[uti] };
+  if (/\.jpe?g$/.test(name)) return { mime: 'image/jpeg' };
+  if (/\.png$/.test(name)) return { mime: 'image/png' };
+  if (/\.gif$/.test(name)) return { mime: 'image/gif' };
+  if (/\.webp$/.test(name)) return { mime: 'image/webp' };
+  return null;
+}
+
+/**
+ * PURE: the SQL that joins a set of message ROWIDs to their attachment rows (filename + type columns).
+ * No file I/O — just the metadata needed to identify renderable images and resolve their on-disk path.
+ * `messageRowIds` are numeric, caller-controlled ids (never user text), so a plain IN(...) list is safe.
+ */
+function buildAttachmentQuery(messageRowIds) {
+  const idList = messageRowIds.join(',');
+  return `
+SELECT maj.message_id     AS message_id,
+       a.filename         AS filename,
+       a.mime_type        AS mime,
+       a.uti              AS uti,
+       a.transfer_name    AS transfer_name
+FROM message_attachment_join maj
+JOIN attachment a ON a.ROWID = maj.attachment_id
+WHERE maj.message_id IN (${idList})
+`;
+}
+
+/**
+ * Read the RENDERABLE-image attachment REFS for a set of message ROWIDs — a `Map<rowid, [{ path, mime
+ * }]>`. Best-effort and NON-fatal: any query failure (e.g. an injected/legacy DB without the
+ * attachment tables) yields an empty map so the thread still renders text. Does NOT touch the
+ * filesystem — the actual file read + base64 encode happens later, only for the paged items (see
+ * {@link enrichPageAttachments}), so a large bounded scan never reads thousands of files.
+ *
+ * @returns {Map<number, Array<{ path: string, mime: string }>>}
+ */
+function readImageAttachmentRefs(db, messageRowIds) {
+  const ids = Array.from(new Set((messageRowIds || []).map(Number).filter(Number.isFinite)));
+  const byMessage = new Map();
+  if (ids.length === 0) return byMessage;
+  let rows = [];
+  try {
+    rows = db.prepare(buildAttachmentQuery(ids)).all();
+  } catch {
+    return byMessage; // no attachment tables / read error → text-only, never fatal
+  }
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const info = imageAttachmentMime(row);
+    if (!info) continue;
+    const filePath = resolveAttachmentPath(row.filename);
+    if (!filePath) continue;
+    const mid = Number(row.message_id);
+    if (!byMessage.has(mid)) byMessage.set(mid, []);
+    byMessage.get(mid).push({ path: filePath, mime: info.mime });
+  }
+  return byMessage;
+}
+
+/**
+ * Read + base64-encode ONE image attachment ref into a CSP-safe `data:` URI, or null when it can't be
+ * loaded (missing/purged file, or larger than `maxBytes`). Best-effort per file — a failure just drops
+ * that image. `readFile` / `statSync` are injected (default the real fs) so this unit-tests without
+ * touching disk.
+ *
+ * @returns {{ url: string }|null}
+ */
+function encodeImageAttachment(ref, { readFile = fs.readFileSync, statSync = fs.statSync, maxBytes = DEFAULT_MAX_ATTACHMENT_BYTES } = {}) {
+  if (!ref || !ref.path || !ref.mime) return null;
+  try {
+    const stat = statSync(ref.path);
+    if (stat && Number.isFinite(stat.size) && stat.size > maxBytes) return null;
+    const buf = readFile(ref.path);
+    const base64 = Buffer.isBuffer(buf) ? buf.toString('base64') : Buffer.from(buf).toString('base64');
+    if (!base64) return null;
+    if (Buffer.byteLength(base64, 'utf8') > maxBytes * 2) return null; // guard when statSync under-reports
+    return { url: `data:${ref.mime};base64,${base64}` };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Turn each paged item's lightweight `_imageRefs` (attached by {@link readMessagesThread}) into the
+ * public `attachments: [{ url }]` the UI renders, then strip the internal field. Only the WINDOWED
+ * page is passed here, so the number of files read is bounded by the page size — never the full scan.
+ * Mutates the page items in place (they are the returned objects) and is fully best-effort: any image
+ * that can't be read is simply omitted, and a row left with no readable images carries no `attachments`.
+ */
+function enrichPageAttachments(page, opts = {}) {
+  for (const item of Array.isArray(page) ? page : []) {
+    if (!item || !Array.isArray(item._imageRefs) || item._imageRefs.length === 0) {
+      if (item) delete item._imageRefs;
+      continue;
+    }
+    const attachments = [];
+    for (const ref of item._imageRefs) {
+      const encoded = encodeImageAttachment(ref, opts);
+      if (encoded) attachments.push(encoded);
+    }
+    delete item._imageRefs;
+    if (attachments.length > 0) item.attachments = attachments;
+  }
+  return page;
+}
+
 /**
  * Read ONE bounded page of a person's Messages (chat.db) thread as normalized timeline items — their
  * 1:1 thread AND any group chats they're in. Reuses messagesSearch.buildScanQuery (same bounded
- * newest-first scan + `< beforeMacSeconds` cursor) and the shared attributedBody decoder. Messages
- * with no decodable text (pure attachments / tapbacks with no body) are skipped — the conversation
- * view surfaces readable text; media-only rows are a documented v1 omission on the Messages side
- * (WhatsApp media DO surface via a placeholder).
+ * newest-first scan + `< beforeMacSeconds` cursor) and the shared attributedBody decoder. A row with
+ * neither decodable text NOR a renderable image attachment (a tapback with no body, a HEIC-only photo)
+ * is skipped; a media-only message that DOES carry a renderable image is kept (text '') so its photo
+ * still shows. Renderable image attachments are attached as lightweight `_imageRefs` (path + mime, no
+ * file read here) for the caller to encode on the paged window (see {@link enrichPageAttachments}).
  *
  * For group rows, `isGroup`/`chatName` come from `chatMeta` and `senderName` attributes an inbound
  * message to its sender via `senderIndex` (null for the user's own messages and for 1:1 rows).
@@ -206,18 +356,24 @@ function readMessagesThread({
 }) {
   if (!Array.isArray(chatIds) || chatIds.length === 0) return { items: [], scanCapped: false };
   const rows = db.prepare(buildScanQuery(chatIds, cutoffMacSeconds, scanLimit, beforeMacSeconds)).all();
+  // Renderable-image refs for the scanned rows (metadata only — no file I/O here). Keyed by message
+  // ROWID so a media-only photo message can be surfaced instead of skipped for having no text.
+  const refsByMessage = readImageAttachmentRefs(db, rows.map((r) => Number(r.rowid)));
   const items = [];
   for (const r of rows) {
     const text = decodeAttributedBody(r.attributed_body, r.text);
-    if (text == null || text.length === 0) continue;
+    const imageRefs = refsByMessage.get(Number(r.rowid)) || [];
+    const hasText = text != null && text.length > 0;
+    // Skip only when the row has NEITHER readable text NOR a renderable image (tapback / HEIC-only).
+    if (!hasText && imageRefs.length === 0) continue;
     const chatId = Number(r.chat_id);
     const meta = (chatMeta && chatMeta.get(chatId)) || { isGroup: false, chatName: null };
     const isFromMe = !!r.is_from_me;
-    items.push({
+    const item = {
       source: 'messages',
       id: `messages:${Number(r.rowid)}`,
       messageRowId: Number(r.rowid),
-      text,
+      text: hasText ? text : '',
       isFromMe,
       macSeconds: r.mac_seconds,
       date: macAbsoluteToDate(r.mac_seconds).toISOString(),
@@ -226,7 +382,11 @@ function readMessagesThread({
       chatName: meta.isGroup ? meta.chatName : null,
       senderName:
         meta.isGroup && !isFromMe ? (senderIndex && senderIndex.get(Number(r.handle_id))) || null : null,
-    });
+    };
+    // Attach the lightweight refs (path + mime); the caller encodes them to `data:` URIs on the paged
+    // window only, so the bounded scan never reads thousands of image files.
+    if (imageRefs.length > 0) item._imageRefs = imageRefs;
+    items.push(item);
   }
   return { items, scanCapped: rows.length >= scanLimit };
 }
@@ -295,6 +455,11 @@ function getCombinedThread(opts) {
     lookbackDays = DEFAULT_THREAD_LOOKBACK_DAYS,
     scanLimit = DEFAULT_THREAD_SCAN_LIMIT,
     now = new Date(),
+    // Injected fs seams for encoding inline image attachments (default the real fs) — kept injectable
+    // so the reader unit-tests the whole photo path with an in-memory fake and no disk access.
+    readAttachmentFile,
+    statAttachmentFile,
+    maxAttachmentBytes = DEFAULT_MAX_ATTACHMENT_BYTES,
   } = opts || {};
 
   const cutoff = dateToMacSeconds(new Date(now.getTime() - lookbackDays * 86_400_000));
@@ -384,6 +549,14 @@ function getCombinedThread(opts) {
       aroundSource: 'messages',
     });
 
+    // Encode inline image attachments to CSP-safe `data:` URIs for the PAGED items only (bounded by
+    // `limit`), so a large scan never reads thousands of files. Best-effort per image.
+    enrichPageAttachments(page, {
+      readFile: readAttachmentFile,
+      statSync: statAttachmentFile,
+      maxBytes: maxAttachmentBytes,
+    });
+
     const hasMore = hasOlder || messagesCapped || whatsappCapped;
     const nextCursor = hasMore && page.length > 0 ? page[0].macSeconds : null;
 
@@ -409,7 +582,14 @@ module.exports = {
   buildChatMeta,
   buildMessagesSenderIndex,
   readMessagesThread,
+  resolveAttachmentPath,
+  imageAttachmentMime,
+  buildAttachmentQuery,
+  readImageAttachmentRefs,
+  encodeImageAttachment,
+  enrichPageAttachments,
   DEFAULT_THREAD_LOOKBACK_DAYS,
   DEFAULT_THREAD_SCAN_LIMIT,
   DEFAULT_THREAD_LIMIT,
+  DEFAULT_MAX_ATTACHMENT_BYTES,
 };

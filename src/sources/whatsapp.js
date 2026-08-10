@@ -26,7 +26,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 
 const { HANDLE_PHONE } = require('../models');
-const { queryDb, canRead } = require('../sqlite');
+const { queryDb, canRead, openReadonly } = require('../sqlite');
 const {
   dateToMacSeconds,
   macAbsoluteToDate,
@@ -36,18 +36,31 @@ const {
 } = require('../utils');
 const { MessageSource } = require('./base');
 
-const DEFAULT_WHATSAPP_DB = path.join(
+// The WhatsApp shared Group Container: ChatStorage.sqlite, LID.sqlite, and the on-disk Media/Profile
+// picture files all live here (siblings). Deriving everything from ONE container path keeps the photo
+// reader in lock-step with the message reader and lets tests point at a temp container.
+const DEFAULT_WHATSAPP_CONTAINER = path.join(
   os.homedir(),
   'Library',
   'Group Containers',
   'group.net.whatsapp.WhatsApp.shared',
-  'ChatStorage.sqlite',
 );
+
+const DEFAULT_WHATSAPP_DB = path.join(DEFAULT_WHATSAPP_CONTAINER, 'ChatStorage.sqlite');
+
+// Phone → lid mapping lives in a SEPARATE store (not ChatStorage). `ZWAZACCOUNT.ZPHONENUMBER` (digits,
+// no leading '+') → `ZWAZACCOUNT.ZIDENTIFIER` ("<lid>@lid"). NOTE: the dedicated `ZWAPHONENUMBERLIDPAIR`
+// table is EMPTY in the live store — `ZWAZACCOUNT` is the source of truth for the join.
+const DEFAULT_WHATSAPP_LID_DB = path.join(DEFAULT_WHATSAPP_CONTAINER, 'LID.sqlite');
 
 // The JID suffix that marks a 1:1 (person) chat. Group chats end in "@g.us".
 const PERSONAL_JID_SUFFIX = '@s.whatsapp.net';
 // The JID suffix that marks a GROUP chat session (e.g. "12036...@g.us").
 const GROUP_JID_SUFFIX = '@g.us';
+// A privacy "@lid" JID (WhatsApp's linked-device identifier); `ZWAZACCOUNT.ZIDENTIFIER` uses this form.
+const LID_JID_SUFFIX = '@lid';
+// A newsletter/channel JID; never a person, so it's excluded from person-photo resolution.
+const NEWSLETTER_JID_SUFFIX = '@newsletter';
 
 /** True when `jid` names a WhatsApp GROUP chat (ends "@g.us"). PURE. */
 function isGroupJid(jid) {
@@ -418,11 +431,272 @@ function readWhatsAppThread({
   return { items, scanCapped: rows.length >= scanLimit, groupsAvailable };
 }
 
+// ── WhatsApp profile-photo resolution ─────────────────────────────────────────────────────────────
+//
+// WhatsApp's own profile photos are on disk and recoverable via a two-DB join that AddressBook can't
+// provide (a WhatsApp-only contact has an empty Contacts card). Chain, all read-only:
+//   1. phone digits (no '+')  → lid   via  LID.sqlite         ZWAZACCOUNT (ZPHONENUMBER → ZIDENTIFIER)
+//   2. lid ("<lid>@lid")      → path  via  ChatStorage.sqlite ZWAPROFILEPICTUREITEM (ZJID → ZPATH)
+//   3. path ("Media/Profile/…") → the on-disk file: the full-res ZPATH usually does NOT exist but the
+//      "<ZPATH>.thumb" sibling (a valid 96×96 JPEG) DOES, so read the thumb first, full-res second.
+// Everything degrades silently: a missing container / DB / file yields no photo, never a throw.
+
+/** SQL: every phone→identifier row in LID.sqlite's ZWAZACCOUNT. */
+function buildAccountQuery() {
+  return `
+SELECT ZPHONENUMBER AS phone,
+       ZIDENTIFIER  AS jid
+FROM ZWAZACCOUNT
+WHERE ZPHONENUMBER IS NOT NULL AND ZIDENTIFIER IS NOT NULL
+`;
+}
+
+/** SQL: every JID→path row in ChatStorage.sqlite's ZWAPROFILEPICTUREITEM (path present). */
+function buildProfilePictureQuery() {
+  return `
+SELECT ZJID  AS jid,
+       ZPATH AS path
+FROM ZWAPROFILEPICTUREITEM
+WHERE ZPATH IS NOT NULL AND ZPATH <> ''
+`;
+}
+
+/**
+ * PURE: true when `jid` can name a PERSON's profile photo file. Excludes `a_`-prefixed rows (avatar/
+ * blob rows that don't point at a file) and group/newsletter JIDs (@g.us / @newsletter). A phone-JID
+ * ("<phone>@s.whatsapp.net") or a lid-JID ("<lid>@lid") both pass.
+ */
+function isPersonPhotoJid(jid) {
+  if (!jid || typeof jid !== 'string') return false;
+  if (jid.startsWith('a_')) return false;
+  if (jid.endsWith(GROUP_JID_SUFFIX) || jid.endsWith(NEWSLETTER_JID_SUFFIX)) return false;
+  return true;
+}
+
+/**
+ * PURE: index ZWAZACCOUNT rows into `phoneMatchKey → { jid: "<lid>@lid", phone: digits }`. Optionally
+ * scoped to `wantedKeys` (a Set of phoneMatchKeys) so a large account table (thousands of rows) only
+ * keeps the handles we're resolving. First writer wins per key (stable). `phone` is retained so the
+ * secondary phone-JID lookup can be built even when the primary lid lookup misses.
+ */
+function buildLidByPhoneKey(accountRows, wantedKeys) {
+  const want = wantedKeys instanceof Set ? wantedKeys : null;
+  const map = new Map();
+  for (const r of accountRows || []) {
+    const phone = String(r && r.phone != null ? r.phone : '').replace(/\D/g, '');
+    const jid = r && r.jid != null ? String(r.jid) : '';
+    if (!phone || !jid) continue;
+    const key = phoneMatchKey(phone);
+    if (!key) continue;
+    if (want && !want.has(key)) continue;
+    if (!map.has(key)) map.set(key, { jid, phone });
+  }
+  return map;
+}
+
+/**
+ * PURE: index ZWAPROFILEPICTUREITEM rows into `jid → ZPATH`, keeping only person JIDs (see
+ * {@link isPersonPhotoJid}). First writer wins per JID (stable).
+ */
+function buildPhotoPathByJid(profileRows) {
+  const map = new Map();
+  for (const r of profileRows || []) {
+    const jid = r && r.jid != null ? String(r.jid) : '';
+    const p = r && r.path != null ? String(r.path) : '';
+    if (!jid || !p || !isPersonPhotoJid(jid)) continue;
+    if (!map.has(jid)) map.set(jid, p);
+  }
+  return map;
+}
+
+/**
+ * Resolve a container-relative WhatsApp `ZPATH` to the absolute image file to read: the `<path>.thumb`
+ * sibling if it exists, else the full-res `<path>`, else null. `existsSync` is injected (default the
+ * real fs) so it unit-tests without touching disk. The container-escape guard (absolute paths and
+ * `..` traversal that resolve outside `containerDir` are rejected) keeps a malformed ZPATH from ever
+ * reading a file outside the WhatsApp container. Never throws.
+ */
+function resolveWhatsAppPhotoFile(relPath, containerDir, { existsSync = fs.existsSync } = {}) {
+  if (!relPath || !containerDir) return null;
+  const rel = String(relPath);
+  if (path.isAbsolute(rel)) return null;
+  const base = path.resolve(containerDir);
+  const resolved = path.resolve(base, rel);
+  if (resolved !== base && !resolved.startsWith(base + path.sep)) return null; // escaped the container
+  const thumb = `${resolved}.thumb`;
+  try {
+    if (existsSync(thumb)) return thumb;
+  } catch {
+    /* treat an existsSync failure as absent */
+  }
+  try {
+    if (existsSync(resolved)) return resolved;
+  } catch {
+    /* treat an existsSync failure as absent */
+  }
+  return null;
+}
+
+/**
+ * PURE (fs-only): from already-read ZWAZACCOUNT + ZWAPROFILEPICTUREITEM rows, build
+ * `phoneMatchKey → absolute image file path` for the `wantedKeys`. lid is the PRIMARY join; the
+ * phone-JID form ("<phone>@s.whatsapp.net") is a rare SECONDARY. Only keys whose resolved file
+ * actually exists on disk are emitted.
+ */
+function buildWhatsAppPhotoPathIndexFromRows({
+  accountRows,
+  profileRows,
+  wantedKeys,
+  containerDir,
+  existsSync = fs.existsSync,
+}) {
+  const lidByKey = buildLidByPhoneKey(accountRows, wantedKeys);
+  const pathByJid = buildPhotoPathByJid(profileRows);
+  const out = new Map();
+  for (const [key, info] of lidByKey) {
+    let rel = pathByJid.get(info.jid); // primary: the lid JID
+    if (!rel && info.phone) rel = pathByJid.get(`${info.phone}${PERSONAL_JID_SUFFIX}`); // secondary
+    if (!rel) continue;
+    const file = resolveWhatsAppPhotoFile(rel, containerDir, { existsSync });
+    if (file) out.set(key, file);
+  }
+  return out;
+}
+
+/**
+ * Normalize the caller's phone values into the Set of phoneMatchKeys to resolve (emails ignored —
+ * WhatsApp is phone-only). Shared by the path-index and data-URI builders.
+ */
+function wantedPhoneKeys(phoneValues) {
+  const keys = new Set();
+  for (const v of phoneValues || []) {
+    if (v == null) continue;
+    const s = String(v);
+    if (isEmail(s)) continue;
+    const k = phoneMatchKey(s);
+    if (k) keys.add(k);
+  }
+  return keys;
+}
+
+/**
+ * Build `phoneMatchKey → absolute image file path` for the given phone values by opening LID.sqlite +
+ * ChatStorage.sqlite READ-ONLY (mirroring the existing WhatsApp reader: `openReadonly`, which sets
+ * `query_only` and a busy timeout so a running WhatsApp with a WAL is read safely and never mutated).
+ * Returns file PATHS (not bytes) so a caller can compute a cheap change key / read lazily. Degrades to
+ * an EMPTY map on ANY miss (container/DB/file absent or unreadable) and NEVER throws.
+ *
+ * `openDb` / `existsSync` are injected (defaults the real ones) so the DB-touching path unit-tests
+ * with fakes.
+ *
+ * @param {Iterable<string>} phoneValues  the contact phone values to resolve
+ * @param {object} [opts]
+ * @param {string} [opts.chatDbPath]   ChatStorage.sqlite path (default the real store)
+ * @param {string} [opts.lidDbPath]    LID.sqlite path (default: sibling of chatDbPath)
+ * @param {string} [opts.containerDir] media container dir (default: dirname(chatDbPath))
+ * @param {(p:string)=>{prepare:Function,close:Function}} [opts.openDb]  read-only opener
+ * @param {(p:string)=>boolean} [opts.existsSync]
+ * @returns {Map<string,string>}
+ */
+function buildWhatsAppPhotoPathIndex(phoneValues, opts = {}) {
+  const chatDbPath = opts.chatDbPath || DEFAULT_WHATSAPP_DB;
+  const containerDir = opts.containerDir || path.dirname(chatDbPath);
+  const lidDbPath = opts.lidDbPath || path.join(containerDir, 'LID.sqlite');
+  const existsSync = opts.existsSync || fs.existsSync;
+  const open = opts.openDb || openReadonly;
+
+  const wanted = wantedPhoneKeys(phoneValues);
+  if (wanted.size === 0) return new Map();
+
+  let accountRows = [];
+  let profileRows = [];
+  try {
+    if (!existsSync(lidDbPath) || !existsSync(chatDbPath)) return new Map();
+    let db = open(lidDbPath);
+    try {
+      accountRows = db.prepare(buildAccountQuery()).all();
+    } finally {
+      try {
+        db.close();
+      } catch {
+        /* best-effort close */
+      }
+    }
+    db = open(chatDbPath);
+    try {
+      profileRows = db.prepare(buildProfilePictureQuery()).all();
+    } finally {
+      try {
+        db.close();
+      } catch {
+        /* best-effort close */
+      }
+    }
+  } catch {
+    return new Map(); // missing/locked/odd-schema store → no photos, never throw
+  }
+
+  try {
+    return buildWhatsAppPhotoPathIndexFromRows({
+      accountRows,
+      profileRows,
+      wantedKeys: wanted,
+      containerDir,
+      existsSync,
+    });
+  } catch {
+    return new Map();
+  }
+}
+
+/**
+ * Read a resolved WhatsApp photo file and emit a JPEG `data:` URI, or null. A `.thumb` (already a small
+ * 96×96 JPEG) is base64'd RAW (no `sips` re-encode) to match how AddressBook thumbnails are emitted
+ * while avoiding a subprocess spawn per contact; a full-res fallback is downscaled via the shared
+ * `sips` thumbnailer. `readFileSync` is injected for tests. Never throws.
+ */
+function whatsAppPhotoFileToDataUri(absPath, { readFileSync = fs.readFileSync } = {}) {
+  if (!absPath) return null;
+  let bytes;
+  try {
+    bytes = readFileSync(absPath);
+  } catch {
+    return null;
+  }
+  if (!bytes || !bytes.length) return null;
+  // eslint-disable-next-line global-require
+  const { rawJpegDataUri, thumbnailDataUri } = require('../contacts');
+  if (String(absPath).endsWith('.thumb')) {
+    return rawJpegDataUri(bytes) || thumbnailDataUri(bytes) || null;
+  }
+  return thumbnailDataUri(bytes) || rawJpegDataUri(bytes) || null;
+}
+
+/**
+ * Build `phoneMatchKey → JPEG data URI` for the given phone values: the batched, single-pass form of
+ * the reader (one pair of queries for all handles, not N per-contact opens). Degrades to an EMPTY map
+ * on any miss and NEVER throws. `readFileSync` (and the path-index injectables) can be overridden for
+ * tests.
+ */
+function buildWhatsAppPhotoIndex(phoneValues, opts = {}) {
+  const pathIndex = buildWhatsAppPhotoPathIndex(phoneValues, opts);
+  const out = new Map();
+  for (const [key, file] of pathIndex) {
+    const uri = whatsAppPhotoFileToDataUri(file, opts);
+    if (uri) out.set(key, uri);
+  }
+  return out;
+}
+
 class WhatsAppSource extends MessageSource {
-  constructor(dbPath = DEFAULT_WHATSAPP_DB) {
+  constructor(dbPath = DEFAULT_WHATSAPP_DB, { lidDbPath, containerDir } = {}) {
     super();
     this.sourceName = 'whatsapp';
     this.dbPath = dbPath;
+    // The media container + LID store are siblings of ChatStorage.sqlite; derive them so a test that
+    // points dbPath at a temp fixture automatically finds the matching LID.sqlite + Media/ dir.
+    this.containerDir = containerDir || path.dirname(dbPath);
+    this.lidDbPath = lidDbPath || path.join(this.containerDir, 'LID.sqlite');
   }
 
   isAvailable() {
@@ -451,8 +725,30 @@ class WhatsAppSource extends MessageSource {
         // last_mac_seconds is already normalized to seconds-since-2001 by the query.
         lastContacted: macAbsoluteToDate(lastMacSeconds),
         source: this.sourceName,
+        // Fallback avatar (filled below): a WhatsApp-derived photo used by the pipeline ONLY when the
+        // Contacts card carries no likeness — so a WhatsApp-only contact still gets a face. '' when
+        // WhatsApp has no photo / the store is unreadable.
+        photo: '',
       });
     }
+
+    // Best-effort WhatsApp profile-photo enrichment. One batched pair of queries for all handles, fully
+    // guarded so a missing/locked WhatsApp store degrades to today's behavior (no photos), never a throw.
+    try {
+      const photoIndex = buildWhatsAppPhotoIndex(
+        contacts.map((c) => c.handle),
+        { chatDbPath: this.dbPath, lidDbPath: this.lidDbPath, containerDir: this.containerDir },
+      );
+      if (photoIndex.size > 0) {
+        for (const c of contacts) {
+          const uri = photoIndex.get(phoneMatchKey(c.handle));
+          if (uri) c.photo = uri;
+        }
+      }
+    } catch {
+      /* WhatsApp photo store unavailable → leave every photo '' (no regression) */
+    }
+
     return contacts;
   }
 }
@@ -460,9 +756,22 @@ class WhatsAppSource extends MessageSource {
 module.exports = {
   WhatsAppSource,
   DEFAULT_WHATSAPP_DB,
+  DEFAULT_WHATSAPP_CONTAINER,
+  DEFAULT_WHATSAPP_LID_DB,
   buildAggQuery,
   jidToPhone,
   isGroupJid,
+  // WhatsApp profile-photo reader
+  buildAccountQuery,
+  buildProfilePictureQuery,
+  isPersonPhotoJid,
+  buildLidByPhoneKey,
+  buildPhotoPathByJid,
+  resolveWhatsAppPhotoFile,
+  buildWhatsAppPhotoPathIndexFromRows,
+  buildWhatsAppPhotoPathIndex,
+  whatsAppPhotoFileToDataUri,
+  buildWhatsAppPhotoIndex,
   extractWhatsAppText,
   buildSessionQuery,
   buildSessionMetaQuery,

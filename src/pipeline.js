@@ -16,6 +16,10 @@ class Accumulator {
     this.messageCount = 0;
     this.lastContacted = null; // Date | null
     this.photo = ''; // data URI from the resolved Contacts record, when it has a likeness
+    // A source-provided FALLBACK avatar (e.g. a WhatsApp profile photo carried on the SourceContact).
+    // Used only when NO Contacts likeness is available for the person; a Contacts photo always wins, so
+    // this can never overwrite one. First non-empty wins (stable).
+    this.fallbackPhoto = '';
   }
 
   add(contact, name, photo) {
@@ -26,6 +30,12 @@ class Accumulator {
     // Meta rows pass '' so they never clobber a photo an earlier handle already contributed.
     if (photo && !this.photo) {
       this.photo = photo;
+    }
+    // A message source may carry its own fallback avatar (WhatsApp does). Kept SEPARATE from the
+    // Contacts photo above so Contacts precedence is preserved — this is only used when the person has
+    // no Contacts likeness at all (see the person-emit below).
+    if (contact.photo && !this.fallbackPhoto) {
+      this.fallbackPhoto = contact.photo;
     }
     if (contact.handleType === HANDLE_EMAIL) {
       this.emails.add(normalizeEmail(contact.handle));
@@ -100,7 +110,9 @@ function mergeContacts(contacts, resolver) {
       source: acc.sources.join(','),
       messageCount: acc.messageCount,
       lastContactedAt: acc.lastContacted, // guaranteed set: every acc has >=1 contact
-      photo: acc.photo, // '' when the person has no Contacts likeness
+      // Contacts likeness wins; a WhatsApp (or other source) fallback avatar fills in ONLY when the
+      // person has no Contacts photo. '' when neither exists.
+      photo: acc.photo || acc.fallbackPhoto,
     });
   }
 

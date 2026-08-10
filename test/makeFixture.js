@@ -194,6 +194,102 @@ COMMIT;
   runSqlite(dbPath, sql);
 }
 
+// Build a synthetic WhatsApp SHARED CONTAINER for the profile-photo reader: ChatStorage.sqlite (with
+// the 1:1 message tables AND ZWAPROFILEPICTUREITEM), a sibling LID.sqlite (ZWAZACCOUNT phone→lid map),
+// and the on-disk Media/Profile thumbnail files. Mirrors the real Group Container layout so the reader
+// resolves phone → lid → ZPATH → "<ZPATH>.thumb" end-to-end. Proves: lid-primary + phone-JID-secondary
+// joins, `.thumb` chosen over a missing full-res, a lid with a DB path but NO file on disk (→ null),
+// and `a_`-prefixed / group JIDs being ignored.
+//
+// Cast of contacts:
+//   * Alice (15551112222) — lid 111222@lid, thumb on disk  → resolves via the PRIMARY lid join.
+//   * Dana  (15550009999) — lid 999000@lid, DB path but NO file on disk → resolves to NULL.
+//   * Eve   (15557778888) — lid 777888@lid has NO profile row, but a phone-JID row DOES + thumb on disk
+//                            → resolves via the SECONDARY phone-JID join.
+//   * a group row (@g.us) and an `a_`-prefixed blob row are present but must be ignored.
+function buildWhatsAppPhotoContainer(containerDir) {
+  const now = Date.now();
+  const at = (days) => new Date(now - days * DAY_MS);
+  const chatDb = path.join(containerDir, 'ChatStorage.sqlite');
+  const lidDb = path.join(containerDir, 'LID.sqlite');
+
+  // 1:1 sessions so fetchContacts() returns Alice, Dana, Eve (recent messages).
+  const sessions = [
+    [1, '15551112222@s.whatsapp.net', 0, 'Alice Anderson'],
+    [2, '15550009999@s.whatsapp.net', 0, 'Dana Doe'],
+    [3, '15557778888@s.whatsapp.net', 0, 'Eve Example'],
+  ];
+  const messages = []; // [zpk, sessionPk, dateLiteral, isFromMe]
+  let zpk = 1;
+  const addMsgs = (sessionPk, count, lastDate) => {
+    for (let i = 0; i < count; i += 1) {
+      messages.push([zpk, sessionPk, toMacNs(new Date(lastDate.getTime() - i * DAY_MS)).toString(), i % 2]);
+      zpk += 1;
+    }
+  };
+  addMsgs(1, 5, at(1));
+  addMsgs(2, 4, at(2));
+  addMsgs(3, 3, at(3));
+
+  // ZWAPROFILEPICTUREITEM (ZJID → ZPATH). Dana's file is intentionally NOT written to disk.
+  const profilePics = [
+    ['111222@lid', 'Media/Profile/111222-1'], // Alice: lid primary, thumb ON disk
+    ['999000@lid', 'Media/Profile/999000-2'], // Dana: DB path but NO file on disk → null
+    ['15557778888@s.whatsapp.net', 'Media/Profile/777888-3'], // Eve: phone-JID secondary, thumb ON disk
+    ['a_blobrow@lid', 'Media/Profile/should-be-ignored'], // a_-prefixed → ignored
+    ['120363000000000001@g.us', 'Media/Profile/group'], // group → ignored
+  ];
+
+  const chatSql = `
+CREATE TABLE ZWACHATSESSION (Z_PK INTEGER PRIMARY KEY, ZCONTACTJID TEXT, ZSESSIONTYPE INTEGER, ZPARTNERNAME TEXT);
+CREATE TABLE ZWAMESSAGE (Z_PK INTEGER PRIMARY KEY, ZCHATSESSION INTEGER, ZMESSAGEDATE, ZISFROMME INTEGER);
+CREATE TABLE ZWAPROFILEPICTUREITEM (Z_PK INTEGER PRIMARY KEY, ZJID TEXT, ZPATH TEXT);
+BEGIN;
+${sessions
+  .map(
+    (s) =>
+      `INSERT INTO ZWACHATSESSION (Z_PK, ZCONTACTJID, ZSESSIONTYPE, ZPARTNERNAME) VALUES (${s[0]}, ${sqlStr(s[1])}, ${s[2]}, ${sqlStr(s[3])});`,
+  )
+  .join('\n')}
+${messages
+  .map(
+    (m) =>
+      `INSERT INTO ZWAMESSAGE (Z_PK, ZCHATSESSION, ZMESSAGEDATE, ZISFROMME) VALUES (${m[0]}, ${m[1]}, ${m[2]}, ${m[3]});`,
+  )
+  .join('\n')}
+${profilePics
+  .map((p, i) => `INSERT INTO ZWAPROFILEPICTUREITEM (Z_PK, ZJID, ZPATH) VALUES (${i + 1}, ${sqlStr(p[0])}, ${sqlStr(p[1])});`)
+  .join('\n')}
+COMMIT;
+`;
+  runSqlite(chatDb, chatSql);
+
+  // LID.sqlite ZWAZACCOUNT (phone digits, no '+') → ZIDENTIFIER ("<lid>@lid").
+  const accounts = [
+    ['15551112222', '111222@lid'], // Alice
+    ['15550009999', '999000@lid'], // Dana
+    ['15557778888', '777888@lid'], // Eve
+  ];
+  const lidSql = `
+CREATE TABLE ZWAZACCOUNT (Z_PK INTEGER PRIMARY KEY, ZPHONENUMBER TEXT, ZIDENTIFIER TEXT);
+BEGIN;
+${accounts
+  .map((a, i) => `INSERT INTO ZWAZACCOUNT (Z_PK, ZPHONENUMBER, ZIDENTIFIER) VALUES (${i + 1}, ${sqlStr(a[0])}, ${sqlStr(a[1])});`)
+  .join('\n')}
+COMMIT;
+`;
+  runSqlite(lidDb, lidSql);
+
+  // On-disk thumbnails: Alice + Eve get a valid JPEG "<ZPATH>.thumb"; Dana's file is absent.
+  const jpeg = Buffer.from(TINY_JPEG_BASE64, 'base64');
+  const mediaDir = path.join(containerDir, 'Media', 'Profile');
+  fs.mkdirSync(mediaDir, { recursive: true });
+  fs.writeFileSync(path.join(mediaDir, '111222-1.thumb'), jpeg);
+  fs.writeFileSync(path.join(mediaDir, '777888-3.thumb'), jpeg);
+
+  return { containerDir, chatDb, lidDb, jpeg };
+}
+
 // Build a synthetic Calendar.sqlitedb mimicking the macOS CalendarStore schema (verified against a
 // real store). Proves: small-meeting attendee cap (2..8), solo/huge-invite exclusion, lookback
 // filtering, per-attendee co-attendance COUNT + MAX(date), Identity.address email fallback, and
@@ -535,6 +631,7 @@ module.exports = {
   mojibake,
   buildChatDb,
   buildWhatsAppDb,
+  buildWhatsAppPhotoContainer,
   buildCalendarDb,
   buildAddressbook,
   buildInstagramArchiveFiles,

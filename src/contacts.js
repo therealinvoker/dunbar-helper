@@ -149,6 +149,19 @@ function thumbnailDataUri(imageBytes) {
 }
 
 /**
+ * Wrap ALREADY-JPEG bytes in a `data:image/jpeg;base64,...` URI WITHOUT re-encoding, or null when the
+ * bytes aren't a JPEG. Used for images that are already small, correctly-formatted JPEGs (e.g. a
+ * WhatsApp `<path>.thumb`, a valid 96×96 JPEG) so we skip an unnecessary `sips` subprocess spawn per
+ * contact. Validates the JPEG magic (`FF D8 FF`) so a non-JPEG (HEIC/PNG/garbage) falls through to the
+ * caller's `sips`-based {@link thumbnailDataUri} path instead of emitting a mis-typed data URI. Pure.
+ */
+function rawJpegDataUri(imageBytes) {
+  if (!Buffer.isBuffer(imageBytes) || imageBytes.length < 3) return null;
+  if (imageBytes[0] !== 0xff || imageBytes[1] !== 0xd8 || imageBytes[2] !== 0xff) return null;
+  return `data:image/jpeg;base64,${imageBytes.toString('base64')}`;
+}
+
+/**
  * Lazily produce a contact's thumbnail `data:` URI (or '' when it has no usable embedded photo),
  * memoizing the result on the contact object. Deferred so `sips` runs ONLY for the contacts that
  * actually make it into the exported CSV — not for every record loaded into the lookup maps — and
@@ -728,6 +741,7 @@ module.exports = {
   readPhotoBytes,
   indexContactByKey,
   thumbnailDataUri,
+  rawJpegDataUri,
   listAddressBookPeople,
   readAddressBookCardById,
   normalizeSourceId,

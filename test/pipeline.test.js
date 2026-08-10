@@ -109,6 +109,45 @@ test('carries the Contacts thumbnail through to the CSV photo column', () => {
   assert.equal(byName['Bob Brown'] ? byName['Bob Brown'].photo : '', '');
 });
 
+test('a source-provided fallback photo (e.g. WhatsApp) fills a person with no Contacts likeness', () => {
+  // Carol isn't in Contacts and carries a WhatsApp-style fallback avatar on the SourceContact.
+  const resolver = new ContactResolver([abDb]);
+  const waCarol = {
+    handle: '+15553334444',
+    handleType: 'phone',
+    messageCount: 3,
+    lastContacted: new Date(),
+    source: 'whatsapp',
+    photo: 'data:image/jpeg;base64,WA_CAROL',
+  };
+
+  const people = mergeContacts([waCarol], resolver);
+  const carol = people.find((p) => p.phone === '+15553334444');
+
+  assert.ok(carol, 'Carol emitted');
+  assert.equal(carol.photo, 'data:image/jpeg;base64,WA_CAROL', 'the WhatsApp fallback avatar fills the empty photo');
+});
+
+test('a Contacts likeness ALWAYS wins over a source fallback photo (fallback never overwrites)', () => {
+  // Alice HAS an embedded AddressBook likeness. A WhatsApp fallback on her SourceContact must not win.
+  const resolver = new ContactResolver([abDb]);
+  const waAlice = {
+    handle: '+15551112222',
+    handleType: 'phone',
+    messageCount: 2,
+    lastContacted: new Date(),
+    source: 'whatsapp',
+    photo: 'data:image/jpeg;base64,WA_SHOULD_NOT_WIN',
+  };
+
+  const people = mergeContacts([waAlice], resolver);
+  const alice = people.find((p) => p.name === 'Alice Anderson');
+
+  assert.ok(alice, 'Alice resolved from Contacts');
+  assert.match(alice.photo, /^data:image\/jpeg;base64,/);
+  assert.notEqual(alice.photo, 'data:image/jpeg;base64,WA_SHOULD_NOT_WIN', 'Contacts likeness kept, fallback ignored');
+});
+
 test('normalizePhone', () => {
   assert.equal(normalizePhone('(555) 123-4567'), '5551234567');
   assert.equal(normalizePhone('+1 555 123 4567'), '+15551234567');

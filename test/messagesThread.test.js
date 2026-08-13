@@ -18,11 +18,111 @@ const {
   buildChatMeta,
   buildMessagesSenderIndex,
   imageAttachmentMime,
+  sniffImageMime,
+  decodeImageSize,
+  buildAttachmentQuery,
   readImageAttachmentRefs,
   transcodeHeicToJpeg,
   encodeImageAttachment,
   enrichPageAttachments,
+  URL_BALLOON_BUNDLE_ID,
 } = require('../src/sources/messagesThread');
+
+// --- real-shaped image header fixtures (magic bytes + intrinsic size), built by hand so the sniffer
+// and the dimension decoder are exercised against the same byte layouts the real files use. No image
+// library, no disk: every fixture is a few dozen bytes.
+const u16be = (n) => {
+  const b = Buffer.alloc(2);
+  b.writeUInt16BE(n);
+  return b;
+};
+
+/** 8-byte PNG signature + the IHDR chunk carrying width/height as big-endian u32s. */
+function pngFixture(width, height) {
+  const b = Buffer.alloc(33);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0);
+  b.writeUInt32BE(13, 8); // IHDR payload length
+  b.write('IHDR', 12, 'latin1');
+  b.writeUInt32BE(width, 16);
+  b.writeUInt32BE(height, 20);
+  return b;
+}
+
+/** SOI + a JFIF APP0 segment (so the scanner must WALK a segment) + an SOF0 frame header. */
+function jpegFixture(width, height) {
+  const app0Payload = Buffer.alloc(14);
+  app0Payload.write('JFIF\u0000', 0, 'latin1');
+  const app0 = Buffer.concat([Buffer.from([0xff, 0xe0]), u16be(app0Payload.length + 2), app0Payload]);
+  const sofPayload = Buffer.alloc(9);
+  sofPayload[0] = 8; // sample precision
+  sofPayload.writeUInt16BE(height, 1);
+  sofPayload.writeUInt16BE(width, 3);
+  sofPayload[5] = 3; // component count
+  const sof = Buffer.concat([Buffer.from([0xff, 0xc0]), u16be(sofPayload.length + 2), sofPayload]);
+  return Buffer.concat([Buffer.from([0xff, 0xd8]), app0, sof, Buffer.alloc(8)]);
+}
+
+/** 'GIF89a' + the logical screen descriptor's little-endian u16 width/height. */
+function gifFixture(width, height) {
+  const b = Buffer.alloc(16);
+  b.write('GIF89a', 0, 'latin1');
+  b.writeUInt16LE(width, 6);
+  b.writeUInt16LE(height, 8);
+  return b;
+}
+
+/** A RIFF/WEBP container with a VP8X chunk (canvas size as 24-bit LE "minus one" values). */
+function webpFixture(width, height) {
+  const b = Buffer.alloc(32);
+  b.write('RIFF', 0, 'latin1');
+  b.writeUInt32LE(24, 4);
+  b.write('WEBP', 8, 'latin1');
+  b.write('VP8X', 12, 'latin1');
+  b.writeUInt32LE(10, 16);
+  const w = width - 1;
+  const h = height - 1;
+  b[24] = w & 0xff;
+  b[25] = (w >> 8) & 0xff;
+  b[26] = (w >> 16) & 0xff;
+  b[27] = h & 0xff;
+  b[28] = (h >> 8) & 0xff;
+  b[29] = (h >> 16) & 0xff;
+  return b;
+}
+
+/** An ISO-BMFF 'ftyp' box with the `heic` brand (what an iPhone-shot link image looks like). */
+function heicFixture() {
+  const b = Buffer.alloc(24);
+  b.writeUInt32BE(24, 0);
+  b.write('ftypheic', 4, 'latin1');
+  return b;
+}
+
+/** A Windows ICO header (00 00 01 00) — i.e. a site favicon, which must never become a hero image. */
+function icoFixture() {
+  const b = Buffer.alloc(22);
+  b.writeUInt16LE(0, 0); // reserved
+  b.writeUInt16LE(1, 2); // type: icon
+  b.writeUInt16LE(1, 4); // one image
+  b[6] = 16;
+  b[7] = 16;
+  return b;
+}
+
+/** A rich-link attachment row exactly as chat.db stores it: opaque UTI, NULL mime, payload filename. */
+function richLinkRow(over = {}) {
+  return {
+    message_id: 700,
+    filename: '~/Library/Messages/Attachments/ab/12/GUID/preview.pluginPayloadAttachment',
+    mime: null,
+    uti: 'dyn.age81a5dzq7y066dbtf0g82peqf4hk2pdrb00n5xy',
+    transfer_name: 'A1B2C3D4.pluginPayloadAttachment',
+    total_bytes: 64_000,
+    hide_attachment: 1,
+    balloon_bundle_id: URL_BALLOON_BUNDLE_ID,
+    ...over,
+  };
+}
 
 const CONTACT = { personId: 'p-alice', name: 'Alice', values: ['+16045551234'] };
 // The full app contact list, so a group message from Bob resolves to his name (not his raw handle).
@@ -546,4 +646,333 @@ test('getCombinedThread renders a HEIC photo message by transcoding it to JPEG (
   assert.equal(photo.id, 'messages:40');
   assert.equal(photo.attachments.length, 1);
   assert.equal(photo.attachments[0].url, `data:image/jpeg;base64,${jpeg.toString('base64')}`);
+});
+
+// --- rich-link (URL balloon) preview images: magic-byte sniffing + hero selection ---
+// Messages caches a link's preview image on THIS Mac but files it as an opaque payload (NULL mime,
+// per-machine dynamic UTI, `.pluginPayloadAttachment` name), so it can only be identified by its bytes.
+// Nothing here touches the network — that is the whole point of sourcing the image locally.
+
+test('sniffImageMime identifies each renderable format from its magic bytes', () => {
+  assert.deepEqual(sniffImageMime(pngFixture(1200, 630)), { mime: 'image/png' });
+  assert.deepEqual(sniffImageMime(jpegFixture(1200, 630)), { mime: 'image/jpeg' });
+  assert.deepEqual(sniffImageMime(gifFixture(48, 48)), { mime: 'image/gif' });
+  assert.deepEqual(sniffImageMime(webpFixture(800, 400)), { mime: 'image/webp' });
+  // HEIC can't render in Chromium → routed to the SAME sips transcode a HEIC photo uses.
+  assert.deepEqual(sniffImageMime(heicFixture()), { mime: 'image/jpeg', transcode: true });
+});
+
+test('sniffImageMime rejects favicons, non-images and unusable buffers', () => {
+  assert.equal(sniffImageMime(icoFixture()), null, 'an ICO is a favicon, never a preview image');
+  assert.equal(sniffImageMime(Buffer.from('<html><head><title>x</title></head>')), null);
+  // An ISO-BMFF box that is NOT a HEIF brand (e.g. a video preview) is not an image.
+  const mp4 = Buffer.alloc(24);
+  mp4.writeUInt32BE(24, 0);
+  mp4.write('ftypisom', 4, 'latin1');
+  assert.equal(sniffImageMime(mp4), null);
+  assert.equal(sniffImageMime(Buffer.alloc(4)), null, 'too short to classify');
+  assert.equal(sniffImageMime(null), null);
+  assert.equal(sniffImageMime(undefined), null);
+});
+
+test('decodeImageSize reads intrinsic pixel dimensions from PNG / JPEG / GIF / WebP headers', () => {
+  assert.deepEqual(decodeImageSize(pngFixture(1200, 630), 'image/png'), { width: 1200, height: 630 });
+  assert.deepEqual(decodeImageSize(jpegFixture(1024, 512), 'image/jpeg'), { width: 1024, height: 512 });
+  assert.deepEqual(decodeImageSize(gifFixture(320, 240), 'image/gif'), { width: 320, height: 240 });
+  assert.deepEqual(decodeImageSize(webpFixture(800, 400), 'image/webp'), { width: 800, height: 400 });
+});
+
+test('decodeImageSize degrades to null (never throws) when the header is unreadable', () => {
+  assert.equal(decodeImageSize(pngFixture(10, 10).subarray(0, 14), 'image/png'), null, 'truncated');
+  assert.equal(decodeImageSize(Buffer.from([0xff, 0xd8, 0xff]), 'image/jpeg'), null, 'no frame header');
+  assert.equal(decodeImageSize(pngFixture(10, 10), 'image/heic'), null, 'unsupported mime');
+  assert.equal(decodeImageSize(null, 'image/png'), null);
+  // A PNG whose IHDR marker is corrupt must not be trusted into bogus dimensions.
+  const badPng = pngFixture(5, 5);
+  badPng.write('XXXX', 12, 'latin1');
+  assert.equal(decodeImageSize(badPng, 'image/png'), null);
+});
+
+test('imageAttachmentMime defers ONLY rich-link payloads to byte sniffing', () => {
+  // A URL-balloon payload: no metadata can classify it → sniff at read time.
+  assert.deepEqual(imageAttachmentMime(richLinkRow()), { sniff: true });
+
+  // Every OTHER balloon plugin writes `.pluginPayloadAttachment` files too. Their internals must NOT
+  // start surfacing as chat images, so they stay unclassified.
+  const findMy =
+    'com.apple.messages.MSMessageExtensionBalloonPlugin:0000000000:com.apple.findmy.FindMyMessagesApp';
+  assert.equal(imageAttachmentMime(richLinkRow({ balloon_bundle_id: findMy })), null);
+  assert.equal(imageAttachmentMime(richLinkRow({ balloon_bundle_id: null })), null, 'a plain message');
+  assert.equal(imageAttachmentMime(richLinkRow({ balloon_bundle_id: '' })), null);
+
+  // A rich-link row that DOES declare a usable type keeps the cheap metadata path (no sniff needed).
+  assert.deepEqual(imageAttachmentMime(richLinkRow({ mime: 'image/png' })), { mime: 'image/png' });
+  assert.deepEqual(imageAttachmentMime(richLinkRow({ uti: 'public.heic' })), {
+    mime: 'image/jpeg',
+    transcode: true,
+  });
+});
+
+test('buildAttachmentQuery joins message for the balloon id and selects the size/hidden columns', () => {
+  const sql = buildAttachmentQuery([1, 2]);
+  assert.ok(sql.includes('JOIN message m ON m.ROWID = maj.message_id'), 'joins message');
+  assert.ok(sql.includes('balloon_bundle_id'), 'carries the balloon id that scopes sniffing');
+  assert.ok(sql.includes('total_bytes'), 'carries the cheap size used to rank the hero image');
+  assert.ok(sql.includes('hide_attachment'));
+  assert.ok(sql.includes('IN (1,2)'));
+});
+
+test('readImageAttachmentRefs ranks a link payload largest-first and drops icon-sized ones', () => {
+  const db = {
+    prepare: () => ({
+      all: () => [
+        // The favicon (small) arrives FIRST, as it often does in row order.
+        richLinkRow({ filename: '~/A/favicon.pluginPayloadAttachment', total_bytes: 40_000 }),
+        richLinkRow({ filename: '~/A/hero.pluginPayloadAttachment', total_bytes: 180_000 }),
+        // Below the byte floor → never even considered (no file is opened for it).
+        richLinkRow({ filename: '~/A/pixel.pluginPayloadAttachment', total_bytes: 120 }),
+      ],
+    }),
+  };
+
+  const refs = readImageAttachmentRefs(db, [700]);
+
+  const paths = refs.get(700).map((r) => r.path);
+  assert.equal(paths.length, 2, 'the sub-1KB payload is dropped on metadata alone');
+  assert.ok(paths[0].endsWith('/hero.pluginPayloadAttachment'), 'largest payload is tried first');
+  assert.ok(paths[1].endsWith('/favicon.pluginPayloadAttachment'));
+  assert.ok(refs.get(700)[0].sniff && refs.get(700)[0].richLink);
+  assert.equal(refs.get(700)[0].mime, undefined, 'the type is unknown until the bytes are read');
+});
+
+test('readImageAttachmentRefs leaves real photo order alone (only link payloads are re-ranked)', () => {
+  const db = {
+    prepare: () => ({
+      all: () => [
+        { message_id: 800, filename: '~/A/first.jpg', mime: 'image/jpeg', uti: null, transfer_name: 'first.jpg', total_bytes: 90 },
+        { message_id: 800, filename: '~/A/second.jpg', mime: 'image/jpeg', uti: null, transfer_name: 'second.jpg', total_bytes: 900_000 },
+      ],
+    }),
+  };
+
+  const refs = readImageAttachmentRefs(db, [800]);
+
+  assert.ok(refs.get(800)[0].path.endsWith('/first.jpg'), 'photos keep the order they were sent in');
+  assert.equal(refs.get(800).length, 2, 'and a small photo is never size-filtered');
+});
+
+test('encodeImageAttachment sniffs a rich-link payload into a data: URI with intrinsic dimensions', () => {
+  const png = pngFixture(1200, 630);
+
+  const ok = encodeImageAttachment(
+    { path: '/x/preview.pluginPayloadAttachment', sniff: true, richLink: true },
+    { readFile: () => png, statSync: () => ({ size: png.length }) },
+  );
+
+  assert.equal(ok.url, `data:image/png;base64,${png.toString('base64')}`);
+  assert.equal(ok.width, 1200, 'the wide OG aspect ratio is reported to the UI');
+  assert.equal(ok.height, 630);
+});
+
+test('encodeImageAttachment drops a rich-link payload that is a favicon, an icon-sized image or not an image', () => {
+  const enc = (buf) =>
+    encodeImageAttachment(
+      { path: '/x/p.pluginPayloadAttachment', sniff: true, richLink: true },
+      { readFile: () => buf, statSync: () => ({ size: buf.length }) },
+    );
+
+  assert.equal(enc(icoFixture()), null, 'an ICO favicon');
+  assert.equal(enc(Buffer.from('<!doctype html><html><head></head>')), null, 'an HTML scrap');
+  // A real PNG, but only 32x32 — the site's icon rendered as a PNG rather than an ICO.
+  assert.equal(enc(pngFixture(32, 32)), null, 'sub-64px longest edge → an icon, not a preview');
+  // The same 32x32 PNG as an ordinary PHOTO attachment is still shown: the floor is link-only.
+  const photo = encodeImageAttachment(
+    { path: '/x/tiny.png', mime: 'image/png' },
+    { readFile: () => pngFixture(32, 32), statSync: () => ({ size: 33 }) },
+  );
+  assert.ok(photo && photo.width === 32, 'a genuinely tiny photo is never dropped');
+});
+
+test('encodeImageAttachment routes a HEIC rich-link payload through the shared sips transcode', () => {
+  const jpeg = jpegFixture(900, 600);
+  const calls = [];
+
+  const ok = encodeImageAttachment(
+    { path: '/x/preview.pluginPayloadAttachment', sniff: true, richLink: true },
+    {
+      readFile: () => heicFixture(),
+      statSync: () => ({ size: 24 }),
+      transcodeToJpeg: (p) => {
+        calls.push(p);
+        return jpeg;
+      },
+    },
+  );
+
+  assert.deepEqual(calls, ['/x/preview.pluginPayloadAttachment'], 'transcoded from the path');
+  assert.equal(ok.url, `data:image/jpeg;base64,${jpeg.toString('base64')}`);
+  assert.deepEqual([ok.width, ok.height], [900, 600], 'dimensions come off the resulting JPEG');
+});
+
+test('encodeImageAttachment reports intrinsic dimensions for ordinary photos too', () => {
+  // Regression: dimensions were never returned, so EVERY image fell back to the fixed-height frame.
+  const jpeg = jpegFixture(3024, 4032);
+  const ok = encodeImageAttachment(
+    { path: '/x/IMG.JPG', mime: 'image/jpeg' },
+    { readFile: () => jpeg, statSync: () => ({ size: jpeg.length }) },
+  );
+  assert.deepEqual([ok.width, ok.height], [3024, 4032]);
+
+  // An image whose header can't be parsed still renders — just without the size hints.
+  const opaque = encodeImageAttachment(
+    { path: '/x/odd.png', mime: 'image/png' },
+    { readFile: () => Buffer.from('NOTAREALPNGHEADER'), statSync: () => ({ size: 17 }) },
+  );
+  assert.ok(opaque && opaque.url.startsWith('data:image/png;base64,'));
+  assert.equal(opaque.width, undefined);
+  assert.equal(opaque.height, undefined);
+});
+
+test('enrichPageAttachments keeps ONE hero per link and never opens the remaining payloads', () => {
+  const hero = pngFixture(1200, 630);
+  const read = [];
+  const page = [
+    {
+      id: 'messages:700',
+      text: 'https://example.com/article',
+      _imageRefs: [
+        { path: '/x/hero.pluginPayloadAttachment', sniff: true, richLink: true },
+        { path: '/x/favicon.pluginPayloadAttachment', sniff: true, richLink: true },
+      ],
+    },
+  ];
+
+  enrichPageAttachments(page, {
+    readFile: (p) => {
+      read.push(p);
+      return hero;
+    },
+    statSync: () => ({ size: hero.length }),
+  });
+
+  assert.equal(page[0].attachments.length, 1, 'the favicon never renders beside the hero');
+  assert.deepEqual([page[0].attachments[0].width, page[0].attachments[0].height], [1200, 630]);
+  assert.deepEqual(read, ['/x/hero.pluginPayloadAttachment'], 'and its file is never even read');
+  assert.equal(page[0]._imageRefs, undefined);
+});
+
+test('enrichPageAttachments falls through to the next payload when the largest is not an image', () => {
+  const hero = jpegFixture(600, 400);
+  const page = [
+    {
+      id: 'messages:701',
+      text: 'https://example.com',
+      _imageRefs: [
+        { path: '/x/meta.pluginPayloadAttachment', sniff: true, richLink: true },
+        { path: '/x/hero.pluginPayloadAttachment', sniff: true, richLink: true },
+      ],
+    },
+  ];
+
+  enrichPageAttachments(page, {
+    readFile: (p) => (p.includes('meta') ? Buffer.from('<html><head></head></html>') : hero),
+    statSync: () => ({ size: 64 }),
+  });
+
+  assert.equal(page[0].attachments.length, 1);
+  assert.equal(page[0].attachments[0].url, `data:image/jpeg;base64,${hero.toString('base64')}`);
+});
+
+test('enrichPageAttachments still renders EVERY image of a multi-photo message', () => {
+  const png = pngFixture(100, 100);
+  const page = [
+    {
+      id: 'messages:702',
+      text: '',
+      _imageRefs: [
+        { path: '/x/a.png', mime: 'image/png' },
+        { path: '/x/b.png', mime: 'image/png' },
+        { path: '/x/c.png', mime: 'image/png' },
+      ],
+    },
+  ];
+
+  enrichPageAttachments(page, { readFile: () => png, statSync: () => ({ size: png.length }) });
+
+  assert.equal(page[0].attachments.length, 3, 'the one-hero rule is scoped to link payloads');
+});
+
+test('getCombinedThread renders a rich-link message with its locally-cached preview (end to end)', () => {
+  // A 1:1 chat (500) whose only message (rowid 50) is a shared link: its body is the URL, and Messages
+  // has cached the preview image + a favicon as opaque `.pluginPayloadAttachment` payloads.
+  const MSG = { chat_id: 500, rowid: 50, text: 'https://example.com/piece', attributed_body: null, handle_id: 1, is_from_me: 0, mac_seconds: 1800 };
+  const db = {
+    prepare(sql) {
+      return {
+        all() {
+          if (sql.includes('chat_message_join')) return [{ ...MSG }];
+          if (sql.includes('chat_handle_join')) return [{ chat_id: 500, handle_id: 1 }];
+          if (sql.includes('FROM handle')) return [{ rowid: 1, handle: '+16045551234' }];
+          if (sql.includes('FROM chat')) return [{ rowid: 500, display_name: null }];
+          if (sql.includes('message_attachment_join')) {
+            return [
+              richLinkRow({ message_id: 50, filename: '~/A/icon.pluginPayloadAttachment', total_bytes: 3_000 }),
+              richLinkRow({ message_id: 50, filename: '~/A/hero.pluginPayloadAttachment', total_bytes: 150_000 }),
+            ];
+          }
+          return [];
+        },
+      };
+    },
+  };
+
+  const hero = jpegFixture(1200, 630);
+  const result = getCombinedThread({
+    db,
+    whatsappAvailable: false,
+    contact: CONTACT,
+    contacts: CONTACTS,
+    readAttachmentFile: () => hero,
+    statAttachmentFile: () => ({ size: hero.length }),
+  });
+
+  assert.equal(result.items.length, 1);
+  const link = result.items[0];
+  assert.equal(link.text, 'https://example.com/piece', 'the URL is still the message body');
+  assert.equal(link.attachments.length, 1, 'exactly one hero image');
+  assert.equal(link.attachments[0].url, `data:image/jpeg;base64,${hero.toString('base64')}`);
+  assert.deepEqual([link.attachments[0].width, link.attachments[0].height], [1200, 630]);
+});
+
+test('getCombinedThread leaves a rich-link message text-only when its payloads are purged', () => {
+  // iCloud offloads attachment files; the DB rows remain. The bubble must still render its URL.
+  const MSG = { chat_id: 600, rowid: 60, text: 'https://example.com/gone', attributed_body: null, handle_id: 1, is_from_me: 0, mac_seconds: 1900 };
+  const db = {
+    prepare(sql) {
+      return {
+        all() {
+          if (sql.includes('chat_message_join')) return [{ ...MSG }];
+          if (sql.includes('chat_handle_join')) return [{ chat_id: 600, handle_id: 1 }];
+          if (sql.includes('FROM handle')) return [{ rowid: 1, handle: '+16045551234' }];
+          if (sql.includes('FROM chat')) return [{ rowid: 600, display_name: null }];
+          if (sql.includes('message_attachment_join')) return [richLinkRow({ message_id: 60 })];
+          return [];
+        },
+      };
+    },
+  };
+
+  const result = getCombinedThread({
+    db,
+    whatsappAvailable: false,
+    contact: CONTACT,
+    contacts: CONTACTS,
+    statAttachmentFile: () => {
+      throw new Error('ENOENT');
+    },
+  });
+
+  assert.equal(result.items.length, 1);
+  assert.equal(result.items[0].text, 'https://example.com/gone');
+  assert.equal(result.items[0].attachments, undefined, 'no image, but never an error');
 });

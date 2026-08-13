@@ -47,6 +47,20 @@ const DEFAULT_MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024;
 // bound the dimensions while re-encoding. 2000px is plenty for a conversation image and keeps the
 // resulting JPEG comfortably inside the byte ceiling.
 const HEIC_TRANSCODE_MAX_EDGE_PX = 2000;
+// The Messages balloon plugin that renders a RICH LINK (URL) preview card. Messages ALREADY caches
+// the link's preview image on this Mac (no network needed to show it), but files it as an opaque
+// payload: a `*.pluginPayloadAttachment` filename, a NULL `mime_type` and a per-machine dynamic UTI
+// (`dyn.a…`). No metadata branch can identify it, so such rows are marked "sniff" and classified from
+// their MAGIC BYTES when the paged window is read — see {@link sniffImageMime}.
+const URL_BALLOON_BUNDLE_ID = 'com.apple.messages.URLBalloonProvider';
+// A rich-link payload smaller than this is never the hero preview image (it's a favicon or a 1x1
+// tracking pixel). Applied to the CHEAP `attachment.total_bytes` metadata so tiny payloads are ranked
+// out before any file is opened.
+const RICH_LINK_MIN_BYTES = 1024;
+// ...and a hero image is never this small on its longest edge: a 16/32/48px square is the site's
+// favicon, not its article image. Checked against the DECODED intrinsic size (see
+// {@link decodeImageSize}), which catches an icon whose file is too big for the byte floor to reject.
+const RICH_LINK_MIN_HERO_EDGE_PX = 64;
 
 /**
  * PURE: merge any number of per-source item lists into ONE list sorted ASCENDING by time (oldest
@@ -211,16 +225,19 @@ function resolveAttachmentPath(filename) {
 /**
  * PURE: classify a chat.db attachment row as a renderable image, or null when it isn't one.
  *
- * Two kinds of hit:
+ * Three kinds of hit:
  *   * a DIRECT web-renderable image (jpeg / png / gif / webp) → `{ mime }` (the Chromium renderer
  *     displays these inline as-is);
  *   * a HEIC/HEIF/HEICS image (the iPhone default) → `{ mime: 'image/jpeg', transcode: true }`. HEIC
  *     does NOT render in Chromium, so the encoder transcodes it to JPEG via `sips` before building
  *     the `data:` URI (see {@link transcodeHeicToJpeg}); the reported mime is the POST-transcode
  *     JPEG so the app renders `data:image/jpeg`.
+ *   * a RICH LINK (URL balloon) payload → `{ sniff: true }`: the type is UNKNOWABLE from metadata, so
+ *     the decision is deferred to read time, where {@link sniffImageMime} classifies the magic bytes.
  *
  * The type is resolved from `mime_type`, then the Apple `uti`, then the filename extension (first hit
- * wins). Never throws on odd input.
+ * wins), and only THEN — for a rich-link row alone — deferred to byte sniffing, so a payload that does
+ * declare a usable type keeps the cheap metadata path. Never throws on odd input.
  */
 function imageAttachmentMime(row) {
   const mime = String((row && row.mime) || '').toLowerCase().trim();
@@ -257,6 +274,135 @@ function imageAttachmentMime(row) {
   const heicName = /\.hei[cf]s?$/.test(name);
   if (heicMime || heicUti || heicName) return { mime: 'image/jpeg', transcode: true };
 
+  // LAST resort, and ONLY for a rich-link payload: its type genuinely isn't in the metadata, so defer
+  // to magic-byte sniffing at read time. Scoped to the URL balloon on purpose — every other balloon
+  // plugin (FindMy location snapshots, the Photos/poll extensions, business chat) also writes
+  // `.pluginPayloadAttachment` files, and we do NOT want their internals surfacing as chat images.
+  if (String((row && row.balloon_bundle_id) || '') === URL_BALLOON_BUNDLE_ID) return { sniff: true };
+
+  return null;
+}
+
+/**
+ * PURE: identify an image from its MAGIC BYTES, for attachment rows whose metadata can't be trusted
+ * (rich-link payloads carry a NULL mime_type and an opaque dynamic UTI — see
+ * {@link URL_BALLOON_BUNDLE_ID}). Mirrors {@link imageAttachmentMime}'s return shape so both feed the
+ * same encoder: `{ mime }` for a directly-renderable image, `{ mime: 'image/jpeg', transcode: true }`
+ * for HEIC/HEIF (handed to the same `sips` path as a HEIC photo).
+ *
+ * ICO is deliberately REJECTED rather than reported: an `.ico` in a rich-link payload is the site's
+ * FAVICON, and blowing a 16px icon up to the bubble's image width looks broken. Anything unrecognized
+ * (a `.mov` preview, an HTML scrap, an encrypted/undownloaded stub) also returns null so it's dropped.
+ *
+ * @param {Buffer|Uint8Array|null|undefined} buf  the file's leading bytes (>= 32 recommended)
+ * @returns {{ mime: string, transcode?: boolean }|null}
+ */
+function sniffImageMime(buf) {
+  if (!buf || buf.length < 12) return null;
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  const ascii = (start, end) => b.subarray(start, end).toString('latin1');
+
+  // PNG: 89 'PNG' CR LF 1A LF
+  if (b[0] === 0x89 && ascii(1, 4) === 'PNG' && b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a) {
+    return { mime: 'image/png' };
+  }
+  // JPEG: SOI (FF D8) followed by any marker segment (FF xx).
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return { mime: 'image/jpeg' };
+  // GIF87a / GIF89a
+  if (ascii(0, 3) === 'GIF') return { mime: 'image/gif' };
+  // WebP: a RIFF container whose form type is 'WEBP'.
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return { mime: 'image/webp' };
+  // HEIC/HEIF: an ISO-BMFF box whose type is 'ftyp' and whose brand is a HEIF flavour. Chromium can't
+  // render these, so route them through the SAME `sips` → JPEG transcode a HEIC photo already uses.
+  if (ascii(4, 8) === 'ftyp') {
+    const brand = ascii(8, 12);
+    const HEIF_BRANDS = ['heic', 'heix', 'heim', 'heis', 'hevc', 'hevx', 'hevm', 'hevs', 'heif', 'mif1', 'msf1'];
+    if (HEIF_BRANDS.includes(brand)) return { mime: 'image/jpeg', transcode: true };
+    return null; // some other ISO-BMFF payload (e.g. an mp4/mov link preview) — not an image
+  }
+  // ICO (00 00 01 00) — a favicon. Recognized ONLY so it can be explicitly rejected.
+  if (b[0] === 0x00 && b[1] === 0x00 && b[2] === 0x01 && b[3] === 0x00) return null;
+  return null;
+}
+
+/**
+ * PURE: decode an image's INTRINSIC pixel size from its header bytes, so the UI can size the bubble
+ * thumbnail to the real aspect ratio instead of falling back to a fixed height. Without this a wide
+ * ~1200x630 link-preview image renders in a square-ish box and is visibly cropped.
+ *
+ * Supports the formats the renderer actually displays: PNG (IHDR), JPEG (the first SOF frame header),
+ * GIF (logical screen descriptor) and WebP (VP8 / VP8L / VP8X). HEIC needs no case of its own — it is
+ * transcoded to JPEG BEFORE this runs, so its size is read off the resulting JPEG. Returns null for
+ * anything it can't parse confidently; the caller then simply omits the hints and the existing
+ * fixed-height fallback applies. Never throws (a truncated/corrupt header just yields null).
+ *
+ * @param {Buffer|Uint8Array|null|undefined} buf
+ * @param {string} mime  the (post-transcode) mime from the classifier/sniffer
+ * @returns {{ width: number, height: number }|null}
+ */
+function decodeImageSize(buf, mime) {
+  if (!buf || buf.length < 16) return null;
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  const ok = (w, h) => (Number.isInteger(w) && Number.isInteger(h) && w > 0 && h > 0 ? { width: w, height: h } : null);
+  try {
+    if (mime === 'image/png') {
+      // 8-byte signature, then the IHDR chunk: [len:4]['IHDR'][width:4 BE][height:4 BE].
+      if (b.subarray(12, 16).toString('latin1') !== 'IHDR') return null;
+      return ok(b.readUInt32BE(16), b.readUInt32BE(20));
+    }
+    if (mime === 'image/gif') {
+      return ok(b.readUInt16LE(6), b.readUInt16LE(8));
+    }
+    if (mime === 'image/webp') {
+      const fourcc = b.subarray(12, 16).toString('latin1');
+      if (fourcc === 'VP8 ') {
+        // Lossy: a 3-byte start code (9D 01 2A) at 23, then 14-bit width/height (LE) at 26/28.
+        return ok(b.readUInt16LE(26) & 0x3fff, b.readUInt16LE(28) & 0x3fff);
+      }
+      if (fourcc === 'VP8L') {
+        // Lossless: 14 bits width-1 then 14 bits height-1, bit-packed into a LE u32 at 21.
+        const bits = b.readUInt32LE(21);
+        return ok((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1);
+      }
+      if (fourcc === 'VP8X') {
+        // Extended: canvas width-1 / height-1 as 24-bit LE values at 24 and 27.
+        const w = b[24] | (b[25] << 8) | (b[26] << 16);
+        const h = b[27] | (b[28] << 8) | (b[29] << 16);
+        return ok(w + 1, h + 1);
+      }
+      return null;
+    }
+    if (mime === 'image/jpeg') {
+      // Walk the marker segments to the first Start-Of-Frame, whose payload is
+      // [len:2][precision:1][height:2][width:2][components:1].
+      let o = 2;
+      while (o + 9 < b.length) {
+        if (b[o] !== 0xff) {
+          o += 1; // resync past fill/entropy bytes
+          continue;
+        }
+        const marker = b[o + 1];
+        // Standalone markers carry no length payload: SOI, EOI, TEM and the RSTn run.
+        if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+          o += 2;
+          continue;
+        }
+        if (marker === 0xff) {
+          o += 1; // marker padding
+          continue;
+        }
+        // SOF0..SOF15 except DHT (C4), JPG (C8) and DAC (CC), which are not frame headers.
+        const isSof = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+        if (isSof) return ok(b.readUInt16BE(o + 7), b.readUInt16BE(o + 5));
+        const len = b.readUInt16BE(o + 2);
+        if (len < 2) return null; // malformed segment length → give up rather than loop
+        o += 2 + len;
+      }
+      return null;
+    }
+  } catch {
+    return null; // truncated or corrupt header — fall back to the fixed-height frame
+  }
   return null;
 }
 
@@ -264,17 +410,26 @@ function imageAttachmentMime(row) {
  * PURE: the SQL that joins a set of message ROWIDs to their attachment rows (filename + type columns).
  * No file I/O — just the metadata needed to identify renderable images and resolve their on-disk path.
  * `messageRowIds` are numeric, caller-controlled ids (never user text), so a plain IN(...) list is safe.
+ *
+ * Also joins `message` for `balloon_bundle_id`, which is what SCOPES magic-byte sniffing to rich-link
+ * (URL balloon) payloads only, and selects `total_bytes` (the cheap size used to rank a link's hero
+ * image ahead of its favicon without opening any file) plus `hide_attachment` (Messages' own "this is
+ * balloon payload, not a user attachment" marker, carried for classification/diagnostics).
  */
 function buildAttachmentQuery(messageRowIds) {
   const idList = messageRowIds.join(',');
   return `
-SELECT maj.message_id     AS message_id,
-       a.filename         AS filename,
-       a.mime_type        AS mime,
-       a.uti              AS uti,
-       a.transfer_name    AS transfer_name
+SELECT maj.message_id      AS message_id,
+       a.filename          AS filename,
+       a.mime_type         AS mime,
+       a.uti               AS uti,
+       a.transfer_name     AS transfer_name,
+       a.total_bytes       AS total_bytes,
+       a.hide_attachment   AS hide_attachment,
+       m.balloon_bundle_id AS balloon_bundle_id
 FROM message_attachment_join maj
 JOIN attachment a ON a.ROWID = maj.attachment_id
+JOIN message m ON m.ROWID = maj.message_id
 WHERE maj.message_id IN (${idList})
 `;
 }
@@ -286,7 +441,14 @@ WHERE maj.message_id IN (${idList})
  * filesystem — the actual file read + base64 encode happens later, only for the paged items (see
  * {@link enrichPageAttachments}), so a large bounded scan never reads thousands of files.
  *
- * @returns {Map<number, Array<{ path: string, mime: string }>>}
+ * Rich-link (URL balloon) refs get two extra pieces of metadata-only handling, so a link's HERO image
+ * can be chosen without opening anything: payloads under {@link RICH_LINK_MIN_BYTES} are dropped
+ * (favicons / tracking pixels), and the survivors are ordered LARGEST FIRST. The encoder then walks
+ * that order and keeps the first ref that really is an image, which is why a link costs ~1 file read
+ * rather than one per payload.
+ *
+ * @returns {Map<number, Array<{ path: string, mime?: string, transcode?: boolean, sniff?: boolean,
+ *                              richLink?: boolean, bytes?: number }>>}
  */
 function readImageAttachmentRefs(db, messageRowIds) {
   const ids = Array.from(new Set((messageRowIds || []).map(Number).filter(Number.isFinite)));
@@ -303,11 +465,30 @@ function readImageAttachmentRefs(db, messageRowIds) {
     if (!info) continue;
     const filePath = resolveAttachmentPath(row.filename);
     if (!filePath) continue;
+    const bytes = Number(row.total_bytes);
+    const sizeKnown = Number.isFinite(bytes) && bytes > 0;
+    // A rich-link payload this small is an icon, never the hero image — rank it out for free, before
+    // any file is touched. A row whose size the DB doesn't report is kept and judged at read time.
+    if (info.sniff && sizeKnown && bytes < RICH_LINK_MIN_BYTES) continue;
     const mid = Number(row.message_id);
     if (!byMessage.has(mid)) byMessage.set(mid, []);
     // Carry the `transcode` flag so the (bounded, paged) encoder knows to run `sips` for a HEIC/HEIF
     // source before base64-encoding; direct-renderable images leave it falsy and read straight through.
-    byMessage.get(mid).push({ path: filePath, mime: info.mime, transcode: !!info.transcode });
+    // `sniff`/`richLink` mark a payload whose real type is only knowable from its bytes.
+    byMessage.get(mid).push({
+      path: filePath,
+      mime: info.mime,
+      transcode: !!info.transcode,
+      sniff: !!info.sniff,
+      richLink: !!info.sniff,
+      bytes: sizeKnown ? bytes : undefined,
+    });
+  }
+  // Largest payload first, so the first ref the encoder accepts IS the hero (a link's article image is
+  // reliably bigger than its favicon). Only reorders rich-link refs; a message's real photos keep the
+  // order Messages gave them, which is the order they were sent in.
+  for (const refs of byMessage.values()) {
+    if (refs.some((r) => r.richLink)) refs.sort((a, b) => (b.bytes || 0) - (a.bytes || 0));
   }
   return byMessage;
 }
@@ -358,21 +539,50 @@ function transcodeHeicToJpeg(
 
 /**
  * Read + base64-encode ONE image attachment ref into a CSP-safe `data:` URI, or null when it can't be
- * loaded (missing/purged file, or larger than `maxBytes`). A HEIC/HEIF ref (`ref.transcode`) is first
- * converted to JPEG via `sips` (see {@link transcodeHeicToJpeg}); a direct-renderable image is read
- * straight off disk. Best-effort per file — a failure just drops that image. `readFile` / `statSync` /
- * `transcodeToJpeg` are injected (default the real fs / sips) so this unit-tests without touching disk.
+ * loaded (missing/purged file, or larger than `maxBytes`). Also returns the image's INTRINSIC pixel
+ * size when it can be decoded from the header, so the UI can honour the real aspect ratio instead of
+ * falling back to a fixed-height frame.
  *
- * @returns {{ url: string }|null}
+ * Three ref shapes, all ending in the same `data:` URI:
+ *   * a direct-renderable image → read straight off disk;
+ *   * a HEIC/HEIF ref (`ref.transcode`) → converted to JPEG via `sips` first (see
+ *     {@link transcodeHeicToJpeg}), with the size then read off the resulting JPEG;
+ *   * a rich-link payload (`ref.sniff`) → read, then classified from its MAGIC BYTES via
+ *     {@link sniffImageMime}; anything that isn't really an image is dropped, and a HEIC payload is
+ *     handed to the very same transcode path. A rich-link image whose longest edge is under
+ *     {@link RICH_LINK_MIN_HERO_EDGE_PX} is also dropped — that's a favicon, not a preview.
+ *
+ * Best-effort per file: any failure just drops that image (the row still renders its text). Everything
+ * is LOCAL — bytes Messages already cached on this Mac; nothing is ever fetched over the network.
+ * `readFile` / `statSync` / `transcodeToJpeg` are injected (default the real fs / sips) so this
+ * unit-tests without touching disk.
+ *
+ * @returns {{ url: string, width?: number, height?: number }|null}
  */
 function encodeImageAttachment(
   ref,
   { readFile = fs.readFileSync, statSync = fs.statSync, maxBytes = DEFAULT_MAX_ATTACHMENT_BYTES, transcodeToJpeg = transcodeHeicToJpeg } = {},
 ) {
-  if (!ref || !ref.path || !ref.mime) return null;
+  if (!ref || !ref.path) return null;
+  if (!ref.mime && !ref.sniff) return null;
   try {
     let buf;
-    if (ref.transcode) {
+    let mime = ref.mime;
+    if (ref.sniff) {
+      // Type unknown from metadata (a rich-link payload): size-gate, read, then classify the bytes.
+      const stat = statSync(ref.path);
+      if (stat && Number.isFinite(stat.size) && stat.size > maxBytes) return null;
+      buf = readFile(ref.path);
+      const sniffed = sniffImageMime(buf);
+      if (!sniffed) return null; // not an image (favicon, video preview, HTML scrap) → drop
+      mime = sniffed.mime;
+      if (sniffed.transcode) {
+        // A HEIC payload: re-encode from the PATH via the shared `sips` transcoder, exactly as a HEIC
+        // photo does, and keep its post-transcode JPEG mime.
+        buf = transcodeToJpeg(ref.path, { maxBytes });
+        if (!buf) return null;
+      }
+    } else if (ref.transcode) {
       // HEIC/HEIF → JPEG (bounded + size-capped inside the transcoder). `ref.mime` is already the
       // post-transcode 'image/jpeg', so the emitted `data:` URI is renderable.
       buf = transcodeToJpeg(ref.path, { maxBytes });
@@ -382,10 +592,17 @@ function encodeImageAttachment(
       if (stat && Number.isFinite(stat.size) && stat.size > maxBytes) return null;
       buf = readFile(ref.path);
     }
-    const base64 = Buffer.isBuffer(buf) ? buf.toString('base64') : Buffer.from(buf).toString('base64');
+    const bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(buf || '');
+    const size = decodeImageSize(bytes, mime);
+    // A tiny rich-link image is the site's favicon; showing it at thumbnail width looks broken, so drop
+    // it and let the next-largest payload (or the plain link text) stand instead.
+    if (ref.richLink && size && Math.max(size.width, size.height) < RICH_LINK_MIN_HERO_EDGE_PX) return null;
+    const base64 = bytes.toString('base64');
     if (!base64) return null;
     if (Buffer.byteLength(base64, 'utf8') > maxBytes * 2) return null; // guard when statSync under-reports
-    return { url: `data:${ref.mime};base64,${base64}` };
+    return size
+      ? { url: `data:${mime};base64,${base64}`, width: size.width, height: size.height }
+      : { url: `data:${mime};base64,${base64}` };
   } catch {
     return null;
   }
@@ -393,10 +610,16 @@ function encodeImageAttachment(
 
 /**
  * Turn each paged item's lightweight `_imageRefs` (attached by {@link readMessagesThread}) into the
- * public `attachments: [{ url }]` the UI renders, then strip the internal field. Only the WINDOWED
- * page is passed here, so the number of files read is bounded by the page size — never the full scan.
- * Mutates the page items in place (they are the returned objects) and is fully best-effort: any image
- * that can't be read is simply omitted, and a row left with no readable images carries no `attachments`.
+ * public `attachments: [{ url, width?, height? }]` the UI renders, then strip the internal field. Only
+ * the WINDOWED page is passed here, so the number of files read is bounded by the page size — never the
+ * full scan. Mutates the page items in place (they are the returned objects) and is fully best-effort:
+ * any image that can't be read is simply omitted, and a row left with no readable images carries no
+ * `attachments`.
+ *
+ * A RICH LINK gets at most ONE image — its hero. The refs arrive largest-first (see
+ * {@link readImageAttachmentRefs}), so the first one that survives sniffing IS the hero, and the walk
+ * stops there: the link's remaining payloads (typically the site favicon) are never read, let alone
+ * rendered beside it.
  */
 function enrichPageAttachments(page, opts = {}) {
   for (const item of Array.isArray(page) ? page : []) {
@@ -407,7 +630,11 @@ function enrichPageAttachments(page, opts = {}) {
     const attachments = [];
     for (const ref of item._imageRefs) {
       const encoded = encodeImageAttachment(ref, opts);
-      if (encoded) attachments.push(encoded);
+      if (!encoded) continue;
+      attachments.push(encoded);
+      // One hero per link. Only ever true for a rich-link payload, so a message carrying several real
+      // photos still renders every one of them.
+      if (ref.richLink) break;
     }
     delete item._imageRefs;
     if (attachments.length > 0) item.attachments = attachments;
@@ -672,6 +899,8 @@ module.exports = {
   readMessagesThread,
   resolveAttachmentPath,
   imageAttachmentMime,
+  sniffImageMime,
+  decodeImageSize,
   buildAttachmentQuery,
   readImageAttachmentRefs,
   transcodeHeicToJpeg,
@@ -681,4 +910,7 @@ module.exports = {
   DEFAULT_THREAD_SCAN_LIMIT,
   DEFAULT_THREAD_LIMIT,
   DEFAULT_MAX_ATTACHMENT_BYTES,
+  URL_BALLOON_BUNDLE_ID,
+  RICH_LINK_MIN_BYTES,
+  RICH_LINK_MIN_HERO_EDGE_PX,
 };

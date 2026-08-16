@@ -25,6 +25,9 @@ const {
   transcodeHeicToJpeg,
   encodeImageAttachment,
   enrichPageAttachments,
+  contactCardAttachment,
+  readContactCardRefs,
+  stripAttachmentPlaceholders,
   URL_BALLOON_BUNDLE_ID,
 } = require('../src/sources/messagesThread');
 
@@ -975,4 +978,173 @@ test('getCombinedThread leaves a rich-link message text-only when its payloads a
   assert.equal(result.items.length, 1);
   assert.equal(result.items[0].text, 'https://example.com/gone');
   assert.equal(result.items[0].attachments, undefined, 'no image, but never an error');
+});
+
+// --- shared CONTACT CARDS (.vcf) ------------------------------------------------------------------
+// A friend sharing someone's contact card used to render as an EMPTY bubble: Messages stores such a
+// message with no text of its own, only the U+FFFC position marker where the attachment sits, and that
+// one invisible character was enough to look like text and draw a bubble around nothing.
+
+test('the attachment placeholder is not text — an attachment-only body reads as empty', () => {
+  assert.equal(stripAttachmentPlaceholders('\uFFFC'), '', 'a card-only message has nothing to say');
+  assert.equal(stripAttachmentPlaceholders('\uFFFC\uFFFC'), '', 'two attachments, still no words');
+  assert.equal(
+    stripAttachmentPlaceholders('\uFFFCHere he is'),
+    'Here he is',
+    'a caption sent with an attachment keeps its words and loses the marker',
+  );
+  assert.equal(stripAttachmentPlaceholders('Just in a meeting'), 'Just in a meeting', 'plain text is untouched');
+  assert.equal(stripAttachmentPlaceholders(null), null, 'a null body stays null for the caller to skip');
+});
+
+test('a contact card is recognized by UTI, mime or filename, and named from the transfer name', () => {
+  assert.deepEqual(
+    contactCardAttachment({ uti: 'public.vcard', mime: 'text/vcard', transfer_name: 'Ethan Reid.vcf' }),
+    { name: 'Ethan Reid' },
+    'the shared person is named without reading the file',
+  );
+  assert.deepEqual(
+    contactCardAttachment({ uti: null, mime: 'text/x-vcard', transfer_name: 'Tarun Nayar.vcf' }),
+    { name: 'Tarun Nayar' },
+    'the older x-vcard mime counts too',
+  );
+  assert.deepEqual(
+    contactCardAttachment({ uti: null, mime: null, transfer_name: 'Marc Benioff.VCF' }),
+    { name: 'Marc Benioff' },
+    'filename alone is enough, case-insensitively',
+  );
+  assert.deepEqual(
+    contactCardAttachment({ uti: null, mime: null, filename: '~/Attachments/ab/Andrew Dawson.vcf' }),
+    { name: 'Andrew Dawson' },
+    'a full path falls back to its basename',
+  );
+  assert.deepEqual(
+    contactCardAttachment({ uti: null, mime: null, transfer_name: 'contact.vcf' }),
+    { name: '' },
+    'an anonymized card still renders — the UI supplies the generic label',
+  );
+  assert.equal(
+    contactCardAttachment({ uti: 'public.png', mime: 'image/png', transfer_name: 'sky.png' }),
+    null,
+    'a photo is not a contact card',
+  );
+});
+
+test('readContactCardRefs keys cards by message and ignores everything else', () => {
+  const db = {
+    prepare: () => ({
+      all: () => [
+        { message_id: 7, uti: 'public.vcard', mime: 'text/vcard', transfer_name: 'Ethan Reid.vcf' },
+        { message_id: 7, uti: 'public.png', mime: 'image/png', transfer_name: 'sky.png' },
+        { message_id: 8, uti: null, mime: null, transfer_name: 'notes.pdf' },
+      ],
+    }),
+  };
+  const refs = readContactCardRefs(db, [7, 8]);
+  assert.deepEqual(refs.get(7), [{ name: 'Ethan Reid' }], 'the card rides alongside the photo on the same message');
+  assert.equal(refs.get(8), undefined, 'a PDF is not a contact card');
+});
+
+test('readContactCardRefs survives a DB without attachment tables', () => {
+  const throwingDb = { prepare() { throw new Error('no such table: attachment'); } };
+  assert.equal(readContactCardRefs(throwingDb, [1]).size, 0, 'best-effort: the thread still renders text');
+});
+
+test('getCombinedThread renders a shared contact card instead of an empty bubble (end to end)', () => {
+  // The reported bug, to the byte: Ryan shares his brother Ethan's card. chat.db stores the message
+  // with NULL text and a body that decodes to the lone U+FFFC placeholder.
+  const MSG = {
+    chat_id: 500,
+    rowid: 50,
+    text: '\uFFFC',
+    attributed_body: null,
+    handle_id: 1,
+    is_from_me: 0,
+    mac_seconds: 1800,
+  };
+  const db = {
+    prepare(sql) {
+      return {
+        all() {
+          if (sql.includes('chat_message_join')) return [{ ...MSG }];
+          if (sql.includes('chat_handle_join')) return [{ chat_id: 500, handle_id: 1 }];
+          if (sql.includes('FROM handle')) return [{ rowid: 1, handle: '+16045551234' }];
+          if (sql.includes('FROM chat')) return [{ rowid: 500, display_name: null }];
+          if (sql.includes('message_attachment_join')) {
+            return [{
+              message_id: 50,
+              filename: '~/Attachments/Ethan Reid.vcf',
+              mime: 'text/vcard',
+              uti: 'public.vcard',
+              transfer_name: 'Ethan Reid.vcf',
+            }];
+          }
+          return [];
+        },
+      };
+    },
+  };
+
+  const result = getCombinedThread({ db, whatsappAvailable: false, contact: CONTACT, contacts: CONTACTS });
+
+  assert.equal(result.items.length, 1, 'the card message is kept, not skipped');
+  const card = result.items[0];
+  assert.equal(card.id, 'messages:50');
+  assert.equal(card.text, '', 'the invisible placeholder never reaches the bubble as text');
+  assert.deepEqual(card.contactCards, [{ name: 'Ethan Reid' }], 'the shared person is named for the chip');
+});
+
+test('a caption sent WITH a contact card keeps its words', () => {
+  const MSG = {
+    chat_id: 501,
+    rowid: 51,
+    text: "\uFFFCHere's his number",
+    attributed_body: null,
+    handle_id: 1,
+    is_from_me: 0,
+    mac_seconds: 1810,
+  };
+  const db = {
+    prepare(sql) {
+      return {
+        all() {
+          if (sql.includes('chat_message_join')) return [{ ...MSG }];
+          if (sql.includes('chat_handle_join')) return [{ chat_id: 501, handle_id: 1 }];
+          if (sql.includes('FROM handle')) return [{ rowid: 1, handle: '+16045551234' }];
+          if (sql.includes('FROM chat')) return [{ rowid: 501, display_name: null }];
+          if (sql.includes('message_attachment_join')) {
+            return [{ message_id: 51, filename: '~/a/Ethan Reid.vcf', mime: 'text/vcard', uti: 'public.vcard', transfer_name: 'Ethan Reid.vcf' }];
+          }
+          return [];
+        },
+      };
+    },
+  };
+
+  const [item] = getCombinedThread({ db, whatsappAvailable: false, contact: CONTACT, contacts: CONTACTS }).items;
+  assert.equal(item.text, "Here's his number", 'the caption survives, the marker does not');
+  assert.deepEqual(item.contactCards, [{ name: 'Ethan Reid' }]);
+});
+
+test('an unrenderable attachment (a PDF) is skipped rather than drawn as an empty bubble', () => {
+  const MSG = { chat_id: 502, rowid: 52, text: '\uFFFC', attributed_body: null, handle_id: 1, is_from_me: 0, mac_seconds: 1820 };
+  const db = {
+    prepare(sql) {
+      return {
+        all() {
+          if (sql.includes('chat_message_join')) return [{ ...MSG }];
+          if (sql.includes('chat_handle_join')) return [{ chat_id: 502, handle_id: 1 }];
+          if (sql.includes('FROM handle')) return [{ rowid: 1, handle: '+16045551234' }];
+          if (sql.includes('FROM chat')) return [{ rowid: 502, display_name: null }];
+          if (sql.includes('message_attachment_join')) {
+            return [{ message_id: 52, filename: '~/a/lease.pdf', mime: 'application/pdf', uti: 'com.adobe.pdf', transfer_name: 'lease.pdf' }];
+          }
+          return [];
+        },
+      };
+    },
+  };
+
+  const result = getCombinedThread({ db, whatsappAvailable: false, contact: CONTACT, contacts: CONTACTS });
+  assert.equal(result.items.length, 0, 'nothing renderable and nothing to read → no bubble at all');
 });

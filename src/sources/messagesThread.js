@@ -435,6 +435,79 @@ WHERE maj.message_id IN (${idList})
 }
 
 /**
+ * The OBJECT REPLACEMENT CHARACTER Messages writes into a message's body to mark where an attachment
+ * sits. It is a POSITION MARKER, never content: a message that is nothing but a shared photo or contact
+ * card decodes to exactly this one character.
+ *
+ * It caused the "empty bubble" bug. Being non-empty it satisfied the has-text check, so an
+ * attachment-only row survived as an item whose entire text was one invisible glyph — the UI dutifully
+ * drew a bubble containing nothing but a timestamp. Stripping it means "has text" once again means "has
+ * something to read", and a caption sent alongside an attachment keeps only its real words.
+ */
+const ATTACHMENT_PLACEHOLDER = /\uFFFC/g;
+
+/** PURE: a message body with the attachment position markers removed. See {@link ATTACHMENT_PLACEHOLDER}. */
+function stripAttachmentPlaceholders(text) {
+  if (text == null) return text;
+  return String(text).replace(ATTACHMENT_PLACEHOLDER, '').trim();
+}
+
+/**
+ * PURE: classify a chat.db attachment row as a shared CONTACT CARD (a `.vcf` / `public.vcard`), or null
+ * when it isn't one. Mirrors the desktop sweep's `isVcardAttachment` detection (UTI, then mime, then
+ * filename) so the bubble shows a card exactly when the Assistant would treat one as shared.
+ *
+ * The name comes from `transfer_name` — Messages names the transferred file after the card's display
+ * name ("Ethan Reid.vcf"), so the shared person can be named WITHOUT reading or parsing the file, which
+ * keeps the bounded scan free of filesystem work. A card whose filename carries no usable name (an
+ * anonymized "contact.vcf") still renders, just unnamed; the UI supplies the generic label.
+ *
+ * @returns {{ name: string }|null}
+ */
+function contactCardAttachment(row) {
+  const uti = String((row && row.uti) || '').toLowerCase().trim();
+  const mime = String((row && row.mime) || '').toLowerCase().trim();
+  const transferName = String((row && (row.transfer_name || row.filename)) || '').trim();
+  const isCard =
+    uti === 'public.vcard' ||
+    mime === 'text/vcard' ||
+    mime === 'text/x-vcard' ||
+    /\.vcf$/i.test(transferName);
+  if (!isCard) return null;
+  // Filename → display name: drop any directory part and the extension. `basename` is deliberate —
+  // `filename` is a full path when `transfer_name` is absent.
+  const base = transferName.split('/').pop() || '';
+  const name = base.replace(/\.vcf$/i, '').replace(/\s+/g, ' ').trim();
+  return { name: name === 'contact' ? '' : name };
+}
+
+/**
+ * Read the shared-CONTACT-CARD refs for a set of message ROWIDs — a `Map<rowid, [{ name }]>`. Shares
+ * {@link buildAttachmentQuery} with the image path (the row already carries uti/mime/transfer_name) and
+ * is likewise best-effort: any query failure yields an empty map so the thread still renders text.
+ * Touches no files — the name comes from the attachment metadata alone.
+ */
+function readContactCardRefs(db, messageRowIds) {
+  const ids = Array.from(new Set((messageRowIds || []).map(Number).filter(Number.isFinite)));
+  const byMessage = new Map();
+  if (ids.length === 0) return byMessage;
+  let rows = [];
+  try {
+    rows = db.prepare(buildAttachmentQuery(ids)).all();
+  } catch {
+    return byMessage; // no attachment tables / read error → text-only, never fatal
+  }
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const card = contactCardAttachment(row);
+    if (!card) continue;
+    const mid = Number(row.message_id);
+    if (!byMessage.has(mid)) byMessage.set(mid, []);
+    byMessage.get(mid).push(card);
+  }
+  return byMessage;
+}
+
+/**
  * Read the RENDERABLE-image attachment REFS for a set of message ROWIDs — a `Map<rowid, [{ path, mime
  * }]>`. Best-effort and NON-fatal: any query failure (e.g. an injected/legacy DB without the
  * attachment tables) yields an empty map so the thread still renders text. Does NOT touch the
@@ -646,10 +719,15 @@ function enrichPageAttachments(page, opts = {}) {
  * Read ONE bounded page of a person's Messages (chat.db) thread as normalized timeline items — their
  * 1:1 thread AND any group chats they're in. Reuses messagesSearch.buildScanQuery (same bounded
  * newest-first scan + `< beforeMacSeconds` cursor) and the shared attributedBody decoder. A row with
- * neither decodable text NOR a renderable image attachment (a tapback with no body, a HEIC-only photo)
- * is skipped; a media-only message that DOES carry a renderable image is kept (text '') so its photo
- * still shows. Renderable image attachments are attached as lightweight `_imageRefs` (path + mime, no
- * file read here) for the caller to encode on the paged window (see {@link enrichPageAttachments}).
+ * nothing to show — no decodable text, no renderable image, no shared contact card (a tapback with no
+ * body, a HEIC-only photo) — is skipped; an attachment-only message that DOES carry something
+ * renderable is kept (text '') so its photo or card still shows. Renderable image attachments are
+ * attached as lightweight `_imageRefs` (path + mime, no file read here) for the caller to encode on the
+ * paged window (see {@link enrichPageAttachments}); shared contact cards need no file read and are
+ * attached directly as `contactCards` (see {@link readContactCardRefs}).
+ *
+ * Message bodies have their attachment position markers stripped first — see
+ * {@link ATTACHMENT_PLACEHOLDER}, whose absence made attachment-only rows render as empty bubbles.
  *
  * For group rows, `isGroup`/`chatName` come from `chatMeta` and `senderName` attributes an inbound
  * message to its sender via `senderIndex` (null for the user's own messages and for 1:1 rows).
@@ -670,13 +748,18 @@ function readMessagesThread({
   // Renderable-image refs for the scanned rows (metadata only — no file I/O here). Keyed by message
   // ROWID so a media-only photo message can be surfaced instead of skipped for having no text.
   const refsByMessage = readImageAttachmentRefs(db, rows.map((r) => Number(r.rowid)));
+  const cardsByMessage = readContactCardRefs(db, rows.map((r) => Number(r.rowid)));
   const items = [];
   for (const r of rows) {
-    const text = decodeAttributedBody(r.attributed_body, r.text);
+    // Strip the attachment position markers BEFORE asking whether there is text: an attachment-only
+    // message decodes to just those markers, and treating them as text is what produced empty bubbles.
+    const text = stripAttachmentPlaceholders(decodeAttributedBody(r.attributed_body, r.text));
     const imageRefs = refsByMessage.get(Number(r.rowid)) || [];
+    const contactCards = cardsByMessage.get(Number(r.rowid)) || [];
     const hasText = text != null && text.length > 0;
-    // Skip only when the row has NEITHER readable text NOR a renderable image (tapback / HEIC-only).
-    if (!hasText && imageRefs.length === 0) continue;
+    // Skip only when the row has NOTHING to show: no readable text, no renderable image and no shared
+    // contact card (a tapback, a HEIC-only photo, an attachment kind we don't render).
+    if (!hasText && imageRefs.length === 0 && contactCards.length === 0) continue;
     const chatId = Number(r.chat_id);
     const meta = (chatMeta && chatMeta.get(chatId)) || { isGroup: false, chatName: null };
     const isFromMe = !!r.is_from_me;
@@ -697,6 +780,8 @@ function readMessagesThread({
     // Attach the lightweight refs (path + mime); the caller encodes them to `data:` URIs on the paged
     // window only, so the bounded scan never reads thousands of image files.
     if (imageRefs.length > 0) item._imageRefs = imageRefs;
+    // Contact cards need no paged enrichment (name only, already read) so they go straight on the item.
+    if (contactCards.length > 0) item.contactCards = contactCards;
     items.push(item);
   }
   return { items, scanCapped: rows.length >= scanLimit };
@@ -903,6 +988,9 @@ module.exports = {
   decodeImageSize,
   buildAttachmentQuery,
   readImageAttachmentRefs,
+  contactCardAttachment,
+  readContactCardRefs,
+  stripAttachmentPlaceholders,
   transcodeHeicToJpeg,
   encodeImageAttachment,
   enrichPageAttachments,

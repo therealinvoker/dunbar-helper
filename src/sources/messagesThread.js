@@ -19,19 +19,47 @@ const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, execFile: execFileAsync } = require('node:child_process');
 
-const { openReadonly } = require('../sqlite');
+const { openReadonly, canRead } = require('../sqlite');
 const {
   macAbsoluteToDate,
   dateToMacSeconds,
   isEmail,
+  macDateSecondsExpr,
   normalizeEmail,
   phoneMatchKey,
 } = require('../utils');
 const { decodeAttributedBody } = require('../attributedBody');
 const { buildContactIndex, resolveHandles, buildScanQuery } = require('./messagesSearch');
-const { readWhatsAppThread } = require('./whatsapp');
+const {
+  readWhatsAppThread,
+  readRecentWhatsAppThreads,
+  readRecentWhatsAppGroups,
+  WHATSAPP_MEDIA_SUBDIR,
+} = require('./whatsapp');
+const { ContactResolver } = require('../contacts');
+const { HANDLE_EMAIL, HANDLE_PHONE } = require('../models');
+
+// A macOS Contacts (AddressBook) resolver, cached across the frequent (~15s) recent-directions polls
+// so we don't re-read the AddressBook DBs every tick. Used to attach a display NAME to an unsaved 1:1
+// thread, which tells the app whether the thread may be auto-filed as a contact: a handle macOS
+// Contacts can name is a real person worth filing; a handle it can't (toll-free senders, robocalls,
+// businesses) is still SURFACED in the inbox, just never filed. See `getRecentDirections`.
+let _contactResolver = null;
+let _contactResolverAt = 0;
+const CONTACT_RESOLVER_TTL_MS = 5 * 60 * 1000;
+function getCachedContactResolver() {
+  const now = Date.now();
+  if (_contactResolver && now - _contactResolverAt < CONTACT_RESOLVER_TTL_MS) return _contactResolver;
+  try {
+    _contactResolver = new ContactResolver();
+  } catch {
+    _contactResolver = null;
+  }
+  _contactResolverAt = now;
+  return _contactResolver;
+}
 
 const DEFAULT_THREAD_LOOKBACK_DAYS = 1825; // ~5 years, matching the search reader
 const DEFAULT_THREAD_SCAN_LIMIT = 4000; // max rows examined PER SOURCE per page
@@ -611,6 +639,320 @@ function transcodeHeicToJpeg(
 }
 
 /**
+ * Bounded, in-process memo of {@link transcodeHeicToJpeg} results, keyed by the SOURCE file's
+ * identity (path + mtime + size) plus the output knobs that change the bytes.
+ *
+ * Why this exists: `sips` is a ~356ms SYNCHRONOUS subprocess (measured) and a photo-heavy thread page
+ * needs one per HEIC, so opening one real conversation spawned 7 of them back to back — 2479ms of a
+ * 2558ms `getThread`, i.e. 97% of it, all of it blocking the DESKTOP MAIN PROCESS. That stalls every
+ * other IPC reply on the same event loop (a concurrent `messages-recent-directions` invoke was
+ * measured landing 2203ms late even though main served it from cache in 1ms), so the whole app feels
+ * frozen while one thread opens. Nothing cached the result, so re-opening the SAME conversation paid
+ * the full price again every time — the observed lag when clicking between conversations.
+ *
+ * Keyed on mtime+size so an edited/replaced file re-transcodes rather than serving stale pixels.
+ * Bounded by total BYTES (not entry count) because entries are whole JPEGs; the oldest are evicted
+ * first (Map preserves insertion order, and a hit re-inserts to keep the eviction order LRU-ish).
+ *
+ * Backed by an on-disk tier (see {@link configureAttachmentCache}) so the cost survives a RESTART.
+ * In-memory alone only covered re-opens within one session, and a cold boot re-paid the full price:
+ * the inbox restores its selected conversation on launch, so a profile of main's startup found
+ * 1797ms — 27% of main's whole busy boot — inside these `sips` spawns, which is what left the app
+ * view's first `messages-recent-directions` invoke sitting for ~3.6s.
+ */
+const HEIC_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const heicJpegCache = new Map();
+let heicJpegCacheBytes = 0;
+
+/**
+ * Where the on-disk transcode tier lives, and its budget. Defaults under the OS temp dir so the
+ * helper works unconfigured (CLI, tests); the desktop app points this at its userData directory via
+ * {@link configureAttachmentCache} so entries persist across launches instead of being swept.
+ */
+let attachmentCacheDir = path.join(os.tmpdir(), 'dunbar-attachment-cache');
+const ATTACHMENT_CACHE_MAX_BYTES = 512 * 1024 * 1024;
+// Prune is O(directory), so amortize it rather than running it on every write.
+const ATTACHMENT_CACHE_PRUNE_EVERY = 25;
+let attachmentCacheWrites = 0;
+
+/**
+ * Point the on-disk transcode cache at `dir` (created lazily on first write). Pass a falsy value to
+ * disable the disk tier entirely and keep only the in-memory memo.
+ */
+function configureAttachmentCache(dir) {
+  attachmentCacheDir = dir || null;
+}
+
+/** Stable filename for a cache key — the key itself contains a path, so it can't be one. */
+function attachmentCacheFile(key) {
+  if (!attachmentCacheDir) return null;
+  return path.join(attachmentCacheDir, `${crypto.createHash('sha1').update(key).digest('hex')}.jpg`);
+}
+
+/**
+ * Delete the oldest entries (by mtime) until the cache directory is back under its byte budget.
+ * Best-effort: a cache we can't prune is a disk-space concern, never a correctness one.
+ */
+function pruneAttachmentCache({ readdir = fs.readdirSync, stat = fs.statSync, rm = fs.rmSync } = {}) {
+  if (!attachmentCacheDir) return;
+  try {
+    const entries = [];
+    let total = 0;
+    for (const name of readdir(attachmentCacheDir)) {
+      try {
+        const file = path.join(attachmentCacheDir, name);
+        const st = stat(file);
+        entries.push({ file, size: st.size, mtimeMs: st.mtimeMs || 0 });
+        total += st.size;
+      } catch {
+        /* vanished mid-walk — ignore */
+      }
+    }
+    if (total <= ATTACHMENT_CACHE_MAX_BYTES) return;
+    entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const e of entries) {
+      if (total <= ATTACHMENT_CACHE_MAX_BYTES) break;
+      try {
+        rm(e.file, { force: true });
+        total -= e.size;
+      } catch {
+        /* best-effort */
+      }
+    }
+  } catch {
+    /* unreadable cache dir → nothing to prune */
+  }
+}
+
+/**
+ * Cache key for one transcode, or null when the source can't be identified (no stat → never cached,
+ * so correctness never depends on the cache being able to see the file).
+ */
+function heicCacheKey(srcPath, { statSync = fs.statSync, maxBytes, maxEdgePx } = {}) {
+  try {
+    const st = statSync(srcPath);
+    if (!st || !Number.isFinite(st.size)) return null;
+    return `${srcPath}\u0000${st.mtimeMs || 0}\u0000${st.size}\u0000${maxEdgePx}\u0000${maxBytes}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * {@link transcodeHeicToJpeg} with two cache tiers in front of it — the default transcoder for
+ * {@link encodeImageAttachment}. Lookup order is memory → disk → `sips`, and a disk hit is promoted
+ * back into memory. A miss delegates to the real (injectable, side-effect-free) function so its
+ * behaviour and tests stay untouched; only successful non-empty results are stored, so a
+ * failed/skipped photo is retried next time rather than being cached as a permanent failure.
+ */
+function transcodeHeicToJpegCached(srcPath, opts = {}) {
+  const {
+    maxBytes = DEFAULT_MAX_ATTACHMENT_BYTES,
+    maxEdgePx = HEIC_TRANSCODE_MAX_EDGE_PX,
+    statSync = fs.statSync,
+    cache = heicJpegCache,
+    // Disk seams, injected so the tier is testable without touching a real directory.
+    readCacheFile = fs.readFileSync,
+    writeCacheFile = fs.writeFileSync,
+    rename = fs.renameSync,
+    mkdir = fs.mkdirSync,
+  } = opts;
+  const key = cache ? heicCacheKey(srcPath, { statSync, maxBytes, maxEdgePx }) : null;
+  if (key) {
+    const hit = cache.get(key);
+    if (hit) {
+      // Re-insert so the hottest photos are the last to be evicted.
+      cache.delete(key);
+      cache.set(key, hit);
+      return hit;
+    }
+  }
+
+  // Disk tier: survives a restart, which is the whole point — a cold boot re-opens the same
+  // conversation and would otherwise re-spawn `sips` for every photo in it.
+  const cacheFile = key ? attachmentCacheFile(key) : null;
+  if (cacheFile) {
+    try {
+      const cached = readCacheFile(cacheFile);
+      const buf = Buffer.isBuffer(cached) ? cached : Buffer.from(cached || '');
+      if (buf.length && buf.length <= maxBytes) {
+        rememberHeicJpeg(cache, key, buf);
+        return buf;
+      }
+    } catch {
+      /* not cached yet (ENOENT) or unreadable → fall through to the transcode */
+    }
+  }
+
+  const out = transcodeHeicToJpeg(srcPath, opts);
+  if (key && out && out.length) storeHeicJpeg(key, out, { cache, writeCacheFile, rename, mkdir });
+  return out;
+}
+
+/**
+ * Put one finished transcode into BOTH tiers (memory, then disk). Shared by the synchronous
+ * {@link transcodeHeicToJpegCached} and the parallel {@link prewarmHeicTranscodes} so the two can
+ * never disagree about how an entry is keyed or written.
+ */
+function storeHeicJpeg(
+  key,
+  buf,
+  { cache = heicJpegCache, writeCacheFile = fs.writeFileSync, rename = fs.renameSync, mkdir = fs.mkdirSync } = {},
+) {
+  if (!key || !buf || !buf.length) return;
+  if (cache) rememberHeicJpeg(cache, key, buf);
+  const cacheFile = attachmentCacheFile(key);
+  if (!cacheFile) return;
+  try {
+    mkdir(attachmentCacheDir, { recursive: true });
+    // Write to a unique temp name and rename, so a crash mid-write can't leave a TRUNCATED JPEG
+    // behind for the next boot to serve as a valid cache hit.
+    const tmpFile = `${cacheFile}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    writeCacheFile(tmpFile, buf);
+    rename(tmpFile, cacheFile);
+    attachmentCacheWrites += 1;
+    if (attachmentCacheWrites % ATTACHMENT_CACHE_PRUNE_EVERY === 0) pruneAttachmentCache();
+  } catch {
+    /* read-only disk / no space → the memory tier still works */
+  }
+}
+
+/** Store a transcode in the in-memory tier, evicting oldest-first to stay under budget. */
+function rememberHeicJpeg(cache, key, buf) {
+  cache.set(key, buf);
+  if (cache !== heicJpegCache) return;
+  heicJpegCacheBytes += buf.length;
+  // `keys()` yields insertion order, so the front of the Map is the coldest entry.
+  while (heicJpegCacheBytes > HEIC_CACHE_MAX_BYTES && cache.size > 1) {
+    const oldest = cache.keys().next().value;
+    const evicted = cache.get(oldest);
+    cache.delete(oldest);
+    heicJpegCacheBytes -= evicted ? evicted.length : 0;
+  }
+}
+
+/**
+ * {@link transcodeHeicToJpeg} with the `sips` spawn made ASYNCHRONOUS, so several can run at once.
+ * Only the subprocess is off-thread; the post-conversion stat/read/cleanup stay synchronous because
+ * they cost microseconds against the ~281ms conversion and sharing the sync seams keeps the two
+ * transcoders' behaviour identical. Same best-effort contract: resolves to the JPEG Buffer, or null.
+ *
+ * @returns {Promise<Buffer|null>}
+ */
+function transcodeHeicToJpegAsync(srcPath, opts = {}) {
+  const {
+    execFile = execFileAsync,
+    readFile = fs.readFileSync,
+    statSync = fs.statSync,
+    rm = fs.rmSync,
+    maxBytes = DEFAULT_MAX_ATTACHMENT_BYTES,
+    maxEdgePx = HEIC_TRANSCODE_MAX_EDGE_PX,
+  } = opts;
+  if (!srcPath) return Promise.resolve(null);
+  const id = crypto.randomBytes(8).toString('hex');
+  const outPath = path.join(os.tmpdir(), `dunbar-thread-heic-${id}.jpg`);
+  return new Promise((resolve) => {
+    const args = ['-s', 'format', 'jpeg', '-Z', String(maxEdgePx), srcPath, '--out', outPath];
+    execFile('sips', args, { stdio: 'ignore' }, (err) => {
+      let out = null;
+      try {
+        const stat = err ? null : statSync(outPath);
+        if (stat && Number.isFinite(stat.size) && stat.size <= maxBytes) {
+          const buf = readFile(outPath);
+          const bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(buf || '');
+          out = bytes.length ? bytes : null;
+        }
+      } catch {
+        out = null; // unreadable output → drop this image, never throw
+      }
+      try {
+        rm(outPath, { force: true });
+      } catch {
+        /* best-effort temp cleanup */
+      }
+      resolve(out);
+    });
+  });
+}
+
+/**
+ * How many `sips` conversions to run at once. Conversion is CPU-bound and this machine class has 6
+ * performance cores; measured on 8 real iPhone HEICs, going wide took the page from 2252ms serial to
+ * 534ms (4.2x). Capped rather than using the full logical-core count so a photo-heavy page can't
+ * saturate the machine while the user is doing something else.
+ */
+const HEIC_PREWARM_CONCURRENCY = 6;
+
+/**
+ * Fill the transcode caches for a page's HEIC refs IN PARALLEL, before the synchronous
+ * {@link enrichPageAttachments} pass runs over them.
+ *
+ * The serial path is correct but pays ~281ms per photo one at a time, so a first-ever photo thread
+ * cost ~2.2s of wall time with the desktop main process blocked for all of it (see
+ * {@link heicJpegCache} for how that stalls unrelated IPC). Running the conversions concurrently and
+ * awaiting them costs the same CPU but ~4x less wall time, AND leaves main's event loop free to
+ * answer other invokes while `sips` works. Enrichment afterwards is then pure cache hits.
+ *
+ * Skips anything already in memory or on disk, so a warm thread does no work and resolves
+ * immediately. Keys are computed exactly as the synchronous path computes them — `maxBytes` must
+ * match what {@link enrichPageAttachments} will pass, or the prewarmed entries would simply be
+ * missed. Best-effort throughout: a failure here just means the sync path transcodes it as before.
+ *
+ * @returns {Promise<number>} how many transcodes were newly cached.
+ */
+async function prewarmHeicTranscodes(page, opts = {}) {
+  const {
+    maxBytes = DEFAULT_MAX_ATTACHMENT_BYTES,
+    maxEdgePx = HEIC_TRANSCODE_MAX_EDGE_PX,
+    statSync = fs.statSync,
+    existsSync = fs.existsSync,
+    cache = heicJpegCache,
+    concurrency = HEIC_PREWARM_CONCURRENCY,
+    transcode = transcodeHeicToJpegAsync,
+  } = opts;
+
+  // Dedupe by cache key: the same photo can appear in several rows, and it's one conversion.
+  const pending = new Map();
+  for (const item of Array.isArray(page) ? page : []) {
+    const refs = item && Array.isArray(item._imageRefs) ? item._imageRefs : [];
+    for (const ref of refs) {
+      if (!ref || !ref.transcode || !ref.path || ref.kind === 'video') continue;
+      const key = heicCacheKey(ref.path, { statSync, maxBytes, maxEdgePx });
+      if (!key || pending.has(key)) continue;
+      if (cache && cache.has(key)) continue;
+      const cacheFile = attachmentCacheFile(key);
+      try {
+        if (cacheFile && existsSync(cacheFile)) continue;
+      } catch {
+        /* unreadable cache dir → treat as a miss and convert */
+      }
+      pending.set(key, ref.path);
+    }
+  }
+  if (pending.size === 0) return 0;
+
+  const jobs = [...pending];
+  let next = 0;
+  let stored = 0;
+  const worker = async () => {
+    while (next < jobs.length) {
+      const [key, srcPath] = jobs[next++];
+      try {
+        const buf = await transcode(srcPath, opts);
+        if (buf && buf.length) {
+          storeHeicJpeg(key, buf, opts);
+          stored += 1;
+        }
+      } catch {
+        /* one bad photo never fails the page — the sync pass will retry it */
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, worker));
+  return stored;
+}
+
+/**
  * Read + base64-encode ONE image attachment ref into a CSP-safe `data:` URI, or null when it can't be
  * loaded (missing/purged file, or larger than `maxBytes`). Also returns the image's INTRINSIC pixel
  * size when it can be decoded from the header, so the UI can honour the real aspect ratio instead of
@@ -634,7 +976,7 @@ function transcodeHeicToJpeg(
  */
 function encodeImageAttachment(
   ref,
-  { readFile = fs.readFileSync, statSync = fs.statSync, maxBytes = DEFAULT_MAX_ATTACHMENT_BYTES, transcodeToJpeg = transcodeHeicToJpeg } = {},
+  { readFile = fs.readFileSync, statSync = fs.statSync, maxBytes = DEFAULT_MAX_ATTACHMENT_BYTES, transcodeToJpeg = transcodeHeicToJpegCached } = {},
 ) {
   if (!ref || !ref.path) return null;
   if (!ref.mime && !ref.sniff) return null;
@@ -673,9 +1015,56 @@ function encodeImageAttachment(
     const base64 = bytes.toString('base64');
     if (!base64) return null;
     if (Buffer.byteLength(base64, 'utf8') > maxBytes * 2) return null; // guard when statSync under-reports
-    return size
-      ? { url: `data:${mime};base64,${base64}`, width: size.width, height: size.height }
-      : { url: `data:${mime};base64,${base64}` };
+    const out = { url: `data:${mime};base64,${base64}` };
+    if (size) {
+      out.width = size.width;
+      out.height = size.height;
+    }
+    // A 48–140px WhatsApp thumb standing in for a pruned original: flagged so the UI renders it
+    // compactly rather than upscaling a postage stamp to full bubble width.
+    if (ref.lowRes) out.lowRes = true;
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Encode a VIDEO ref (today: only a WhatsApp GIF, which WhatsApp stores as MP4) to an inline
+ * `data:video/mp4` attachment plus an optional poster frame. Separate from
+ * {@link encodeImageAttachment} because none of that function's image machinery applies — there are no
+ * magic bytes to sniff, no HEIC transcode, and no intrinsic size to decode from the container.
+ *
+ * The ref carries its OWN `maxBytes` (a GIF-sized ceiling, far below the image one) so that a
+ * mislabeled real video can never be inlined. Dimensions come from the poster thumb, which shares the
+ * video's aspect ratio — cheaper and more reliable than parsing an MP4 header.
+ *
+ * @returns {{ url: string, kind: 'video', poster?: string, width?: number, height?: number }|null}
+ */
+function encodeVideoAttachment(
+  ref,
+  { readFile = fs.readFileSync, statSync = fs.statSync, maxBytes = DEFAULT_MAX_ATTACHMENT_BYTES } = {},
+) {
+  if (!ref || !ref.path) return null;
+  const ceiling = Number.isFinite(ref.maxBytes) ? Math.min(ref.maxBytes, maxBytes) : maxBytes;
+  try {
+    const stat = statSync(ref.path);
+    if (stat && Number.isFinite(stat.size) && stat.size > ceiling) return null;
+    const buf = readFile(ref.path);
+    const bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(buf || '');
+    if (bytes.length === 0 || bytes.length > ceiling) return null;
+    const base64 = bytes.toString('base64');
+    if (!base64) return null;
+    const out = { url: `data:${ref.mime || 'video/mp4'};base64,${base64}`, kind: 'video' };
+    if (ref.poster) {
+      const poster = encodeImageAttachment({ path: ref.poster, mime: 'image/jpeg' }, { readFile, statSync, maxBytes });
+      // Poster pixels only — deliberately NOT its width/height. WhatsApp square-crops these thumbs
+      // (a measured 192x160 GIF ships a 100x100 poster), so adopting the poster's ratio would squash
+      // the video by 20%. No dimensions are emitted at all: the renderer gets the true intrinsic size
+      // from the MP4 header for free, which no metadata here can improve on.
+      if (poster) out.poster = poster.url;
+    }
+    return out;
   } catch {
     return null;
   }
@@ -697,12 +1086,15 @@ function encodeImageAttachment(
 function enrichPageAttachments(page, opts = {}) {
   for (const item of Array.isArray(page) ? page : []) {
     if (!item || !Array.isArray(item._imageRefs) || item._imageRefs.length === 0) {
-      if (item) delete item._imageRefs;
+      if (item) {
+        delete item._imageRefs;
+        delete item._placeholderOnly;
+      }
       continue;
     }
     const attachments = [];
     for (const ref of item._imageRefs) {
-      const encoded = encodeImageAttachment(ref, opts);
+      const encoded = ref && ref.kind === 'video' ? encodeVideoAttachment(ref, opts) : encodeImageAttachment(ref, opts);
       if (!encoded) continue;
       attachments.push(encoded);
       // One hero per link. Only ever true for a rich-link payload, so a message carrying several real
@@ -710,7 +1102,13 @@ function enrichPageAttachments(page, opts = {}) {
       if (ref.richLink) break;
     }
     delete item._imageRefs;
-    if (attachments.length > 0) item.attachments = attachments;
+    if (attachments.length > 0) {
+      item.attachments = attachments;
+      // Media rendered, so a text that was ONLY a synthesized "[Photo]"/"[GIF]" placeholder is now
+      // redundant beside it. Dropped here rather than at read time so a failed encode keeps its label.
+      if (item._placeholderOnly) item.text = '';
+    }
+    delete item._placeholderOnly;
   }
   return page;
 }
@@ -799,6 +1197,609 @@ function emptyThread(whatsappAvailable = false) {
   };
 }
 
+// Max messages examined for the bulk recent-directions scan. Larger than a single thread page's cap
+// because this scans EVERY 1:1 chat at once (newest-first) to find each chat's latest message; the
+// newest N messages comfortably cover recent inbox activity while staying bounded.
+const DEFAULT_DIRECTIONS_SCAN_LIMIT = 8000;
+
+/**
+ * PURE-ish (DB read only, no file I/O): find each contact's MOST-RECENT 1:1 Messages activity — the
+ * latest message's time and whether the user sent it — for the Today unified inbox's recency ordering
+ * and "they messaged last" (unread) hint.
+ *
+ * Scoped to 1:1 chats on purpose: a person's conversation recency should reflect their DIRECT thread,
+ * not noise from group chats they happen to share. Resolves handles → people, keeps only chats with a
+ * single participant handle that maps to a known contact, then does ONE bounded newest-first scan over
+ * all those chats and takes the first (newest) row seen per chat. A person on both iMessage and SMS has
+ * two 1:1 chats; the later of the two wins.
+ *
+ * @param {object} db                 injected read handle (`prepare(sql).all()`)
+ * @param {Array}  contacts           `[{ personId, name, values: string[] }]` from appdb
+ * @param {number} cutoffMacSeconds   lookback floor (older messages ignored)
+ * @param {number} [scanLimit]        max messages examined across all 1:1 chats
+ * @returns {Map<string, { macSeconds: number, isFromMe: boolean }>} keyed by personId
+ */
+function readRecentMessageDirections(args) {
+  return readRecentThreads(args).matched;
+}
+
+/**
+ * PURE-ish (DB read only): the MOST-RECENT 1:1 Messages activity for EVERY direct thread — both the
+ * ones that map to a known contact (`matched`, keyed by personId) AND the ones whose participant handle
+ * isn't saved as a contact yet (`unmatched`, keyed by the raw handle string). This is the "mirror the
+ * Messages inbox" reader: the unmatched threads are what let the app surface (and auto-file) a person
+ * you just texted from a number that isn't on any card.
+ *
+ * Same scoping as {@link readRecentMessageDirections}: 1:1 chats only (a single participant handle), one
+ * bounded newest-first scan, latest row per chat wins, and the later of a number's iMessage/SMS chats
+ * wins. Group chats are ignored. `contacts` is only used to decide matched-vs-unmatched — an empty
+ * contact list simply routes everything to `unmatched`.
+ *
+ * @returns {{ matched: Map<string, {macSeconds:number,isFromMe:boolean}>,
+ *             unmatched: Map<string, {macSeconds:number,isFromMe:boolean}> }}
+ */
+function readRecentThreads({ db, contacts, cutoffMacSeconds, scanLimit = DEFAULT_DIRECTIONS_SCAN_LIMIT }) {
+  const matched = new Map();
+  const unmatched = new Map();
+  const groups = new Map();
+  const rows = (sql) => db.prepare(sql).all();
+
+  // handle ROWID → its raw address (phone/email), so an UNMATCHED 1:1 chat can still be identified by
+  // the number/email we'd file it under.
+  const handleString = new Map();
+  for (const h of rows('SELECT ROWID AS rowid, id AS handle FROM handle')) {
+    if (h && h.handle) handleString.set(Number(h.rowid), String(h.handle));
+  }
+  if (handleString.size === 0) return { matched, unmatched };
+
+  const index = buildContactIndex(Array.isArray(contacts) ? contacts : []);
+  const handleToPerson = resolveHandles(
+    [...handleString].map(([rowid, handle]) => ({ rowid, handle })),
+    index,
+  );
+
+  // Group chat_handle_join by chat so 1:1 chats (exactly one participant handle) can be told from
+  // groups, and map each 1:1 chat to the person (matched) or raw handle (unmatched) it belongs to.
+  const participants = new Map();
+  for (const m of rows('SELECT chat_id AS chat_id, handle_id AS handle_id FROM chat_handle_join')) {
+    const cid = Number(m.chat_id);
+    if (!participants.has(cid)) participants.set(cid, []);
+    participants.get(cid).push(Number(m.handle_id));
+  }
+  const chatToPerson = new Map();
+  const chatToHandle = new Map();
+  // GROUP chats (more than one participant handle). Kept as their own bucket because a group has no
+  // single person behind it: it can't fold into `matched` (which is keyed by personId) or `unmatched`
+  // (keyed by one handle), so the inbox renders it from the chat itself. Participant names travel with
+  // it so an UNNAMED group — most iMessage groups have no `display_name` — can still be titled from
+  // who's in it rather than showing as blank.
+  const chatToGroupParticipants = new Map();
+  // handle → [chatId]: the unsaved 1:1 chats behind each unmatched handle, so the first-message
+  // aggregate below can be attributed back to the handle even when one number spans two chats.
+  const handleToChatIds = new Map();
+  const chatIds = [];
+  for (const [cid, handleIds] of participants) {
+    if (handleIds.length > 1) {
+      chatToGroupParticipants.set(cid, handleIds);
+      chatIds.push(cid);
+      continue;
+    }
+    const handleId = handleIds[0];
+    const person = handleToPerson.get(handleId);
+    if (person) {
+      chatToPerson.set(cid, person.personId);
+      chatIds.push(cid);
+    } else {
+      const addr = handleString.get(handleId);
+      if (!addr) continue;
+      chatToHandle.set(cid, addr);
+      chatIds.push(cid);
+    }
+  }
+  if (chatIds.length === 0) return { matched, unmatched, groups };
+
+  // Each chat's READ WATERMARK (`chat.last_read_message_timestamp`, normalized to Mac-absolute
+  // SECONDS like every other date here). Secondary guard only: unlike the per-message `is_read` flag
+  // it can reflect a read that happened on ANOTHER device, but in practice the Mac's watermark often
+  // lags the newest inbound row even on a read thread, so it rarely rules anything out on its own.
+  const lastReadByChat = new Map();
+  try {
+    const expr = macDateSecondsExpr('last_read_message_timestamp');
+    for (const c of rows(`SELECT ROWID AS rowid, ${expr} AS last_read_seconds FROM chat`)) {
+      const secs = Number(c && c.last_read_seconds);
+      if (Number.isFinite(secs) && secs > 0) lastReadByChat.set(Number(c.rowid), secs);
+    }
+  } catch {
+    // Older/newer schema without the column — degrade to the `is_read` flag alone rather than throw.
+  }
+
+  // Group identity: `guid` is the ADDRESS a reply must be sent to (AppleScript `send … to chat id
+  // "iMessage;+;chat123…"`, since a group has no participant handle to target), and `display_name` is
+  // the group's name when the user set one. Read only when there IS a group, and in its own try so a
+  // schema surprise costs groups rather than the whole 1:1 read.
+  const chatMeta = new Map();
+  if (chatToGroupParticipants.size > 0) {
+    try {
+      for (const c of rows('SELECT ROWID AS rowid, guid AS guid, display_name AS display_name FROM chat')) {
+        chatMeta.set(Number(c.rowid), { guid: c.guid || null, displayName: c.display_name || null });
+      }
+    } catch {
+      // No guid/display_name available — groups simply can't be addressed or titled, so drop them.
+      chatToGroupParticipants.clear();
+    }
+  }
+
+  // One bounded, newest-first scan; the FIRST row seen per chat is that chat's latest message.
+  // `unread` mirrors the Messages blue dot: the latest message is INBOUND, still flagged unread
+  // (`is_read = 0`), AND newer than that chat's read watermark. A thread whose latest message is
+  // outbound — or an inbound one you've already read (here or on another device) — is NOT unread, so a
+  // "not-yet-replied-to but already-seen" thread doesn't show as unread.
+  //
+  // Only real messages count. `item_type != 0` rows are SERVICE events, not things anyone said —
+  // location shares / Find My (4), group renames and participant changes (1-3) — and they arrive with
+  // `is_read = 0` and `handle_id = 0` forever, because there is nothing to read. Letting one be a
+  // chat's "latest message" both flags a fully-read thread as unread and jumps it up the inbox on a
+  // day the person never wrote. Absent column (injected test DBs) is treated as a normal message.
+  const latestByChat = new Map();
+  for (const r of db.prepare(buildScanQuery(chatIds, cutoffMacSeconds, scanLimit)).all()) {
+    const cid = Number(r.chat_id);
+    if (latestByChat.has(cid)) continue;
+    const itemType = Number(r.item_type ?? 0);
+    if (Number.isFinite(itemType) && itemType !== 0) continue;
+    const isFromMe = !!r.is_from_me;
+    const lastRead = lastReadByChat.get(cid);
+    const afterWatermark = !Number.isFinite(lastRead) || Number(r.mac_seconds) > lastRead;
+    latestByChat.set(cid, {
+      macSeconds: r.mac_seconds,
+      isFromMe,
+      unread: !isFromMe && !r.is_read && afterWatermark,
+    });
+  }
+  for (const [cid, latest] of latestByChat) {
+    const personId = chatToPerson.get(cid);
+    if (personId) {
+      const prev = matched.get(personId);
+      if (!prev || latest.macSeconds > prev.macSeconds) matched.set(personId, latest);
+      continue;
+    }
+    const groupHandleIds = chatToGroupParticipants.get(cid);
+    if (groupHandleIds) {
+      const meta = chatMeta.get(cid);
+      // Unaddressable without a guid — a row the user could tap but never reply in is worse than no
+      // row, so skip it rather than surface a dead end.
+      if (!meta || !meta.guid) continue;
+      groups.set(cid, {
+        ...latest,
+        chatId: cid,
+        chatGuid: meta.guid,
+        name: meta.displayName,
+        // Saved contacts resolve to their card name; everyone else travels as their raw handle, and
+        // naming those is the caller's job (it owns the macOS Contacts resolver).
+        participants: groupHandleIds.map((hid) => {
+          const person = handleToPerson.get(hid);
+          return {
+            personId: person ? person.personId : null,
+            name: person ? person.name : null,
+            handle: handleString.get(hid) || null,
+          };
+        }),
+      });
+      continue;
+    }
+    const handle = chatToHandle.get(cid);
+    if (!handle) continue;
+    if (!handleToChatIds.has(handle)) handleToChatIds.set(handle, []);
+    handleToChatIds.get(handle).push(cid);
+    const prev = unmatched.get(handle);
+    if (!prev || latest.macSeconds > prev.macSeconds) unmatched.set(handle, latest);
+  }
+
+  // The TRUE first-message date per unsaved handle, unbounded by the recency cutoff, so the app can
+  // tell a genuinely NEW conversation from a long relationship that merely resurfaced. A brand-new
+  // contact must only be auto-filed into the "New" circle when it is actually new; a handle whose first
+  // message predates the New window is an established relationship (see `ensureMessagesContact`). Only
+  // the handles we're about to hand over are queried, so this stays a single bounded aggregate.
+  const earliestByChat = earliestSecondsByChat(db, [...chatToHandle.keys()]);
+  for (const [handle, cids] of handleToChatIds) {
+    const entry = unmatched.get(handle);
+    if (!entry) continue;
+    let firstSeen = null;
+    for (const cid of cids) {
+      const secs = earliestByChat.get(cid);
+      if (Number.isFinite(secs) && (firstSeen === null || secs < firstSeen)) firstSeen = secs;
+    }
+    if (firstSeen !== null) entry.firstSeenMacSeconds = firstSeen;
+  }
+  return { matched, unmatched, groups };
+}
+
+/**
+ * PURE-ish read: the earliest real-message mac-second per chat id, GROUP BY chat, with NO recency
+ * cutoff — the relationship's true first-contact date. Service rows (`item_type != 0`: Find My,
+ * renames) are excluded so a location-share can't masquerade as the first message. Returns an empty
+ * map on any error or empty input; a missing `firstSeen` simply means "treat as possibly new".
+ * @returns {Map<number, number>} chatId → earliest mac_seconds
+ */
+function earliestSecondsByChat(db, chatIds) {
+  const out = new Map();
+  if (!Array.isArray(chatIds) || chatIds.length === 0) return out;
+  const idList = chatIds.map((c) => Number(c)).filter(Number.isFinite).join(',');
+  if (!idList) return out;
+  const dateSecs = macDateSecondsExpr('m.date');
+  // `item_type` is absent on injected test DBs; `COALESCE(...,0)=0` keeps those rows (they're normal
+  // messages) while excluding real service events on a live store.
+  const sql = `
+SELECT cmj.chat_id AS chat_id, MIN(${dateSecs}) AS first_mac_seconds
+FROM chat_message_join cmj
+JOIN message m ON m.ROWID = cmj.message_id
+WHERE cmj.chat_id IN (${idList})
+  AND COALESCE(m.item_type, 0) = 0
+GROUP BY cmj.chat_id`;
+  try {
+    for (const r of db.prepare(sql).all()) {
+      const cid = Number(r.chat_id);
+      const secs = Number(r.first_mac_seconds);
+      if (Number.isFinite(cid) && Number.isFinite(secs)) out.set(cid, secs);
+    }
+  } catch {
+    // Older/newer schema (missing item_type on a live store, or a join surprise) — degrade to no
+    // first-seen data rather than throwing; callers treat absence as "possibly new".
+  }
+  return out;
+}
+
+/**
+ * Fetch the latest-message DIRECTION for the user's contacts from macOS Messages (chat.db), so the
+ * Today unified inbox can order conversations by REAL recency (not the phone-imported `lastContactAt`,
+ * which on desktop is only as fresh as the last sync) and flag "they messaged last".
+ *
+ * Bounded + read-only; opens chat.db read-only when no `db` is injected and always closes what it
+ * opened. Best-effort: any read error yields an empty, `available:false` envelope so the caller simply
+ * falls back to its existing recency anchor.
+ *
+ * WhatsApp is merged in when a store is reachable (see {@link mergeWhatsAppDirections}), so the stream
+ * is a genuinely unified inbox and a WhatsApp-only conversation is surfaced rather than dropped. Each
+ * returned row carries the `channel` its newest message arrived on, letting a reply default to the
+ * medium actually last used instead of assuming SMS.
+ *
+ * @param {object}  opts
+ * @param {string}  [opts.dbPath]           chat.db path (opened read-only when no `db` injected)
+ * @param {object}  [opts.db]               injected chat.db read handle (tests / reuse)
+ * @param {string}  [opts.whatsappDbPath]   WhatsApp store path (opened read-only when no `waDb`)
+ * @param {object}  [opts.waDb]             injected WhatsApp read handle (tests / reuse)
+ * @param {boolean} [opts.whatsappAvailable] pass false to skip WhatsApp entirely (desktop's FDA probe)
+ * @param {Array}   opts.contacts           `[{ personId, name, values: string[] }]` from appdb
+ * @param {number}  [opts.lookbackDays]     lookback floor override
+ * @param {number}  [opts.scanLimit]        scan cap override
+ * @param {Date}    [opts.now]              clock injection for the lookback cutoff
+ * @param {object}  [opts.contactResolver]  injected `{ resolve(handle, type) }` (tests); defaults to
+ *                                          the cached macOS Contacts resolver
+ * @returns {{ available: boolean,
+ *            directions: Array<{ personId: string, lastMessageAt: number, isFromMe: boolean,
+ *                                unread: boolean, channel: 'messages'|'whatsapp' }>,
+ *            unmatched: Array<{ handle: string, name: string|null, lastMessageAt: number,
+ *                               isFromMe: boolean, unread: boolean, channel: 'messages'|'whatsapp' }> }}
+ */
+function getRecentDirections(opts) {
+  const {
+    dbPath,
+    db: injectedDb,
+    whatsappDbPath,
+    waDb,
+    whatsappAvailable,
+    contacts,
+    lookbackDays = DEFAULT_THREAD_LOOKBACK_DAYS,
+    scanLimit = DEFAULT_DIRECTIONS_SCAN_LIMIT,
+    now = new Date(),
+    contactResolver,
+  } = opts || {};
+
+  if (!Array.isArray(contacts) || contacts.length === 0) {
+    return { available: true, directions: [], unmatched: [] };
+  }
+
+  const db = injectedDb || (dbPath ? openReadonly(dbPath) : null);
+  if (!db) return { available: false, directions: [], unmatched: [] };
+  const ownsDb = !injectedDb && db;
+  try {
+    const cutoff = dateToMacSeconds(new Date(now.getTime() - lookbackDays * 86_400_000));
+    const { matched, unmatched, groups } = readRecentThreads({
+      db,
+      contacts,
+      cutoffMacSeconds: cutoff,
+      scanLimit,
+    });
+    const directions = [];
+    for (const [personId, latest] of matched) {
+      directions.push({
+        personId,
+        lastMessageAt: macAbsoluteToDate(latest.macSeconds).getTime(),
+        isFromMe: latest.isFromMe,
+        unread: !!latest.unread,
+        channel: CHANNEL_MESSAGES,
+      });
+    }
+    // EVERY recent 1:1 thread whose number/email isn't on any card yet — including the ones macOS
+    // Contacts can't name. This reader mirrors the Messages inbox, so an unknown number the user can
+    // see in Messages must be visible (and countable) in Today too; withholding it here is what made
+    // those threads invisible to Dunbar entirely.
+    //
+    // `name` is therefore ADVISORY, not a filter: it's the signal the app uses to decide whether a
+    // thread may be AUTO-FILED as a contact (a Contacts-named handle is a real person whose card was
+    // deleted or never synced; a nameless one is usually a business / toll-free / robocall sender that
+    // must not land in the "New" circle). Null simply means "show it, don't file it".
+    const resolver = contactResolver || getCachedContactResolver();
+    const unmatchedThreads = [];
+    for (const [handle, latest] of unmatched) {
+      const handleType = isEmail(handle) ? HANDLE_EMAIL : HANDLE_PHONE;
+      const resolved = resolver ? resolver.resolve(handle, handleType) : null;
+      const name = resolved && resolved.displayName ? resolved.displayName : null;
+      unmatchedThreads.push({
+        handle,
+        name,
+        // `inContacts` means macOS Contacts (an existing SOURCE) can name this handle — a real person
+        // whose card was deleted or never synced into Dunbar. It is deliberately the resolver's verdict
+        // ALONE: a WhatsApp profile name (merged in below) must NOT set it, since being nameable on
+        // WhatsApp does not mean the number is in your address book.
+        inContacts: name != null,
+        lastMessageAt: macAbsoluteToDate(latest.macSeconds).getTime(),
+        firstMessageAt: Number.isFinite(latest.firstSeenMacSeconds)
+          ? macAbsoluteToDate(latest.firstSeenMacSeconds).getTime()
+          : undefined,
+        isFromMe: latest.isFromMe,
+        unread: !!latest.unread,
+        channel: CHANNEL_MESSAGES,
+      });
+    }
+    return mergeWhatsAppDirections({
+      messages: { available: true, directions, unmatched: unmatchedThreads },
+      imessageGroups: groups,
+      resolveName: resolver ? (handle) => {
+        const r = resolver.resolve(handle, isEmail(handle) ? HANDLE_EMAIL : HANDLE_PHONE);
+        return r && r.displayName ? r.displayName : null;
+      } : undefined,
+      whatsappDbPath,
+      waDb,
+      whatsappAvailable,
+      contacts,
+      cutoffMacSeconds: cutoff,
+    });
+  } finally {
+    if (ownsDb && typeof db.close === 'function') db.close();
+  }
+}
+
+/** Channel tags on a direction, so the app can route a reply to the medium last actually used. */
+const CHANNEL_MESSAGES = 'messages';
+const CHANNEL_WHATSAPP = 'whatsapp';
+
+/** How many participant names to name explicitly before falling back to "& N others". */
+const GROUP_TITLE_NAMES = 2;
+
+/**
+ * Title an UNNAMED group from who's in it — "Alice, Bob & 3 others" — the way Messages does. Most
+ * iMessage groups have no `display_name` (39 of 44 in the live store), so without this they'd render
+ * blank. Prefers the names of saved contacts and macOS Contacts matches, and falls back to the raw
+ * handle for anyone still unnamed so the row is never empty. PURE.
+ *
+ * @param {Array<{name: string|null, handle: string|null}>} participants
+ * @param {(handle: string) => string|null} [resolveName] optional macOS Contacts lookup
+ */
+function groupTitleFromParticipants(participants, resolveName) {
+  const names = [];
+  for (const p of participants || []) {
+    const name = p.name || (resolveName && p.handle ? resolveName(p.handle) : null) || p.handle;
+    if (name) names.push(String(name));
+  }
+  if (names.length === 0) return 'Group message';
+  // Shortest-first would read oddly; keep chat.db's own participant order for stability across polls.
+  const shown = names.slice(0, GROUP_TITLE_NAMES);
+  const rest = names.length - shown.length;
+  if (rest <= 0) return shown.join(names.length === 2 ? ' & ' : ', ');
+  return `${shown.join(', ')} & ${rest} other${rest === 1 ? '' : 's'}`;
+}
+
+/**
+ * Fold Messages + WhatsApp GROUP threads into one list for the Today inbox's group tier, keeping only
+ * the UNREAD ones.
+ *
+ * Unread-only is deliberate and is what makes this tier usable: the live store holds 44 recent iMessage
+ * groups and 41 WhatsApp groups, so surfacing every one would bury the actual conversations under ~85
+ * rows of ambient group chatter. A group earns a row when it has something you haven't read.
+ *
+ * Each group counts ONCE toward any badge derived from this list — never by message. One live group
+ * (KIDSTOCK) holds 120 unread messages, which would otherwise read as "120" on the Dock.
+ *
+ * @param {Map} imessageGroups  from `readRecentThreads` (keyed by chat ROWID)
+ * @param {Map} whatsappGroups  from `readRecentWhatsAppGroups` (keyed by group JID)
+ * @param {(handle: string) => string|null} [resolveName] macOS Contacts lookup for untitled groups
+ */
+function mergeGroupThreads(imessageGroups, whatsappGroups, resolveName) {
+  const out = [];
+  for (const g of (imessageGroups || new Map()).values()) {
+    if (!g.unread) continue;
+    out.push({
+      // `chatGuid` is both the identity and the reply ADDRESS (AppleScript `send … to chat id`).
+      id: g.chatGuid,
+      // chat.db ROWID — the in-app reader loads the group thread by this (guid isn't a reader key).
+      chatId: g.chatId,
+      channel: CHANNEL_MESSAGES,
+      name: g.name || groupTitleFromParticipants(g.participants, resolveName),
+      // True when the user named the group; a derived title is not a real name and callers may want
+      // to render it differently (and must never write it anywhere as the group's name).
+      named: !!g.name,
+      participantCount: Array.isArray(g.participants) ? g.participants.length : 0,
+      lastMessageAt: macAbsoluteToDate(g.macSeconds).getTime(),
+      isFromMe: g.isFromMe,
+      unread: true,
+      snippet: g.snippet || '',
+    });
+  }
+  for (const g of (whatsappGroups || new Map()).values()) {
+    if (!g.unread) continue;
+    out.push({
+      // The JID identifies the group, but WhatsApp offers no way to ADDRESS a send by it — a reply has
+      // to be routed by the group's name, which is why an unnamed WhatsApp group can't be replied to.
+      id: g.jid,
+      channel: CHANNEL_WHATSAPP,
+      name: g.name || 'Group message',
+      named: !!g.name,
+      participantCount: 0, // not read: WhatsApp group membership needs a separate join, unused here
+      lastMessageAt: macAbsoluteToDate(g.macSeconds).getTime(),
+      isFromMe: g.isFromMe,
+      unread: true,
+      snippet: g.snippet || '',
+    });
+  }
+  return out.sort((a, b) => b.lastMessageAt - a.lastMessageAt);
+}
+
+/** PURE: the smaller of two possibly-undefined numbers; undefined only when BOTH are. */
+function minDefined(a, b) {
+  const av = Number.isFinite(a) ? a : undefined;
+  const bv = Number.isFinite(b) ? b : undefined;
+  if (av === undefined) return bv;
+  if (bv === undefined) return av;
+  return Math.min(av, bv);
+}
+
+/**
+ * Fold WhatsApp's recent per-thread state into an iMessage directions envelope, producing ONE unified
+ * inbox — which is what the Today stream presents ("Unified inbox for Messages and WhatsApp"). Without
+ * this, a WhatsApp-only conversation never appears in the stream at all, and a person you last spoke
+ * to on WhatsApp sorts by their stale imported anchor.
+ *
+ * Merge rules, per person / per handle:
+ *   * `lastMessageAt` + `isFromMe` + `channel` come from whichever channel's latest message is NEWER —
+ *     the row shows, and sorts by, the genuinely most recent thing that happened.
+ *   * `unread` is the OR of both channels. An unread WhatsApp message still deserves the dot even when
+ *     a more recent iMessage in the same card has been read, exactly as both apps' own badges behave.
+ *
+ * Unsaved handles are deduped by phone match key before merging, because the two sources spell the same
+ * number differently — chat.db yields the raw handle ("+16176530757") while a WhatsApp JID yields bare
+ * digits ("16176530757"). Keyed naively, one stranger would render as TWO unsaved rows and be counted
+ * twice in the badge. The chat.db spelling wins as the display/filing handle when both are present
+ * (it's already E.164), and a WhatsApp-only handle is promoted to "+digits".
+ *
+ * Best-effort by design: WhatsApp gated off, missing, or unreadable returns the Messages envelope
+ * untouched rather than failing the whole read. Always closes any handle it opened.
+ */
+function mergeWhatsAppDirections({
+  messages,
+  imessageGroups,
+  resolveName,
+  whatsappDbPath,
+  waDb,
+  whatsappAvailable,
+  contacts,
+  cutoffMacSeconds,
+}) {
+  // Groups from chat.db stand on their own even when WhatsApp is unavailable, so build that tier first
+  // and attach it to every return path below.
+  const withGroups = (envelope, whatsappGroups) => ({
+    ...envelope,
+    groups: mergeGroupThreads(imessageGroups, whatsappGroups, resolveName),
+  });
+  if (whatsappAvailable === false) return withGroups(messages, null);
+  let db = waDb || null;
+  let ownsDb = false;
+  try {
+    if (!db) {
+      // `canRead` needs a probe query — it prepares whatever it's given, so omitting one always
+      // reports false. Probing the session table also rules out schema drift before we scan.
+      if (!whatsappDbPath || !canRead(whatsappDbPath, 'SELECT 1 FROM ZWACHATSESSION LIMIT 1')) {
+        return withGroups(messages, null);
+      }
+      db = openReadonly(whatsappDbPath);
+      ownsDb = true;
+    }
+    const { matched, unmatched } = readRecentWhatsAppThreads({ db, contacts, cutoffMacSeconds });
+    const whatsappGroups = readRecentWhatsAppGroups({ db, cutoffMacSeconds });
+    if (matched.size === 0 && unmatched.size === 0) return withGroups(messages, whatsappGroups);
+
+    // ── Known contacts ──
+    const byPerson = new Map(messages.directions.map((d) => [d.personId, d]));
+    for (const [personId, wa] of matched) {
+      const waAt = macAbsoluteToDate(wa.macSeconds).getTime();
+      const prev = byPerson.get(personId);
+      if (!prev) {
+        byPerson.set(personId, {
+          personId,
+          lastMessageAt: waAt,
+          isFromMe: wa.isFromMe,
+          unread: !!wa.unread,
+          channel: CHANNEL_WHATSAPP,
+        });
+        continue;
+      }
+      const waIsNewer = waAt > prev.lastMessageAt;
+      byPerson.set(personId, {
+        personId,
+        lastMessageAt: waIsNewer ? waAt : prev.lastMessageAt,
+        isFromMe: waIsNewer ? wa.isFromMe : prev.isFromMe,
+        unread: prev.unread || !!wa.unread,
+        channel: waIsNewer ? CHANNEL_WHATSAPP : prev.channel,
+      });
+    }
+
+    // ── Unsaved handles, deduped across the two spellings of the same number ──
+    const byKey = new Map();
+    const keyFor = (handle) => (isEmail(handle) ? `e:${handle.toLowerCase()}` : `p:${phoneMatchKey(handle)}`);
+    for (const t of messages.unmatched) byKey.set(keyFor(t.handle), t);
+    for (const [phone, wa] of unmatched) {
+      const key = keyFor(phone);
+      const waAt = macAbsoluteToDate(wa.macSeconds).getTime();
+      const waFirstAt = Number.isFinite(wa.firstSeenMacSeconds)
+        ? macAbsoluteToDate(wa.firstSeenMacSeconds).getTime()
+        : undefined;
+      // Address-book membership is the Contacts resolver's verdict on the NUMBER, never the WhatsApp
+      // profile name — so a WhatsApp-only acquaintance is not treated as an existing saved contact.
+      const waInContacts = typeof resolveName === 'function' && resolveName(`+${phone}`) != null;
+      const prev = byKey.get(key);
+      if (!prev) {
+        byKey.set(key, {
+          handle: `+${phone}`,
+          name: wa.name,
+          inContacts: waInContacts,
+          lastMessageAt: waAt,
+          firstMessageAt: waFirstAt,
+          isFromMe: wa.isFromMe,
+          unread: !!wa.unread,
+          channel: CHANNEL_WHATSAPP,
+        });
+        continue;
+      }
+      const waIsNewer = waAt > prev.lastMessageAt;
+      byKey.set(key, {
+        handle: prev.handle, // chat.db spelling already E.164; keep it stable as the filing handle
+        name: prev.name || wa.name, // either source naming them is enough to allow auto-filing
+        inContacts: !!prev.inContacts || waInContacts,
+        lastMessageAt: waIsNewer ? waAt : prev.lastMessageAt,
+        // Earliest across BOTH channels — the relationship is as old as its oldest message anywhere.
+        firstMessageAt: minDefined(prev.firstMessageAt, waFirstAt),
+        isFromMe: waIsNewer ? wa.isFromMe : prev.isFromMe,
+        unread: prev.unread || !!wa.unread,
+        channel: waIsNewer ? CHANNEL_WHATSAPP : prev.channel,
+      });
+    }
+
+    return withGroups(
+      {
+        available: true,
+        directions: [...byPerson.values()],
+        unmatched: [...byKey.values()],
+      },
+      whatsappGroups,
+    );
+  } catch {
+    // A missing/renamed WhatsApp store, a schema drift, or a locked read must not cost the user their
+    // Messages inbox — degrade to iMessage-only (chat.db groups included, they're already read).
+    return withGroups(messages, null);
+  } finally {
+    if (ownsDb && db && typeof db.close === 'function') db.close();
+  }
+}
+
 /**
  * Fetch ONE bounded, merged page of a person's combined Messages + WhatsApp conversation.
  *
@@ -844,6 +1845,10 @@ function getCombinedThread(opts) {
     contact,
     contacts,
     chatId,
+    // Opening a KNOWN WhatsApp GROUP directly (from the Today inbox) — read that group's whole thread
+    // by its session JID instead of by a contact's membership. Mutually exclusive with `chatId`
+    // (which is the iMessage-group / 1:1 reader key); when set there is no iMessage side.
+    whatsappGroupJid,
     aroundMessageRowId,
     aroundMacSeconds,
     beforeMacSeconds,
@@ -859,6 +1864,10 @@ function getCombinedThread(opts) {
     // Injected HEIC/HEIF → JPEG transcoder (default the real `sips`-backed one). Kept injectable so
     // the whole HEIC photo path unit-tests with a fake and no `sips` spawn / disk access.
     transcodeAttachment,
+    // Return the page with its `_imageRefs` still un-encoded, plus a non-enumerable
+    // `runAttachmentEnrichment()` to encode them later. Only {@link getThreadAsync} sets this, so it
+    // can transcode the page's HEICs in parallel first; every other caller gets the encoded page.
+    deferAttachmentEnrichment = false,
   } = opts || {};
 
   const cutoff = dateToMacSeconds(new Date(now.getTime() - lookbackDays * 86_400_000));
@@ -910,7 +1919,7 @@ function getCombinedThread(opts) {
     let whatsappCapped = false;
     let waOk = false;
     let waGroupsOk = false;
-    if (whatsappAvailable && contact) {
+    if (whatsappAvailable && (contact || whatsappGroupJid)) {
       try {
         if (!waDb && whatsappDbPath) {
           waDb = openReadonly(whatsappDbPath);
@@ -919,10 +1928,16 @@ function getCombinedThread(opts) {
         if (waDb) {
           const wa = readWhatsAppThread({
             db: waDb,
-            contactValues: contact.values,
+            contactValues: contact ? contact.values : [],
+            groupJids: whatsappGroupJid ? [whatsappGroupJid] : undefined,
             cutoffMacSeconds: cutoff,
             scanLimit,
             beforeMacSeconds: cursor,
+            // WhatsApp media paths are relative to the store's container, so derive the root from the
+            // DB path the caller gave us rather than assuming the default install location.
+            ...(whatsappDbPath
+              ? { mediaRoot: path.join(path.dirname(whatsappDbPath), WHATSAPP_MEDIA_SUBDIR) }
+              : {}),
           });
           whatsappItems = wa.items;
           whatsappCapped = wa.scanCapped;
@@ -950,17 +1965,18 @@ function getCombinedThread(opts) {
 
     // Encode inline image attachments to CSP-safe `data:` URIs for the PAGED items only (bounded by
     // `limit`), so a large scan never reads thousands of files. Best-effort per image.
-    enrichPageAttachments(page, {
+    const enrichOpts = {
       readFile: readAttachmentFile,
       statSync: statAttachmentFile,
       maxBytes: maxAttachmentBytes,
       transcodeToJpeg: transcodeAttachment,
-    });
+    };
+    if (!deferAttachmentEnrichment) enrichPageAttachments(page, enrichOpts);
 
     const hasMore = hasOlder || messagesCapped || whatsappCapped;
     const nextCursor = hasMore && page.length > 0 ? page[0].macSeconds : null;
 
-    return {
+    const result = {
       items: page,
       nextCursor,
       hasMore,
@@ -968,14 +1984,66 @@ function getCombinedThread(opts) {
       whatsappGroupsAvailable: waOk && waGroupsOk,
       focusId,
     };
+    // Hand the un-run enrichment back so `getThreadAsync` can prewarm before running it. Defined
+    // non-enumerably: it holds functions, and this result gets structured-cloned across IPC.
+    if (deferAttachmentEnrichment) {
+      Object.defineProperty(result, 'runAttachmentEnrichment', {
+        value: () => enrichPageAttachments(page, enrichOpts),
+        enumerable: false,
+      });
+    }
+    return result;
   } finally {
     if (ownsDb && typeof db.close === 'function') db.close();
     if (ownsWaDb && waDb && typeof waDb.close === 'function') waDb.close();
   }
 }
 
+/**
+ * {@link getCombinedThread} with the page's HEIC photos transcoded IN PARALLEL rather than one at a
+ * time. Same arguments, same result.
+ *
+ * On a warm cache this does the same work as the synchronous reader. The win is a thread whose
+ * photos haven't been converted yet: serially that's ~281ms per photo with the caller's event loop
+ * blocked throughout (2252ms for a real 8-photo page), versus 534ms here — and because only the
+ * `sips` subprocesses are awaited, the desktop main process stays free to answer other IPC while
+ * they run. The DB scan and the encoding itself stay synchronous, so the reader's logic is unchanged.
+ *
+ * Prefer this anywhere that can await (the desktop's `messages-thread` handler already can);
+ * `getCombinedThread` remains the synchronous entry point.
+ */
+async function getCombinedThreadAsync(opts = {}) {
+  const result = getCombinedThread({ ...opts, deferAttachmentEnrichment: true });
+  const enrich = result.runAttachmentEnrichment;
+  if (typeof enrich !== 'function') return result;
+  // A caller that injected its own transcoder (the unit tests) must not be prewarmed — that would
+  // spawn the real `sips` behind its back.
+  if (!opts.transcodeAttachment) {
+    try {
+      // `maxBytes` has to match what the deferred enrichment will pass, or its lookups miss.
+      await prewarmHeicTranscodes(result.items, {
+        maxBytes: opts.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES,
+      });
+    } catch {
+      /* prewarm is an optimization — the enrichment below still transcodes anything it missed */
+    }
+  }
+  enrich();
+  return result;
+}
+
 module.exports = {
   getCombinedThread,
+  getCombinedThreadAsync,
+  getRecentDirections,
+  mergeWhatsAppDirections,
+  mergeGroupThreads,
+  groupTitleFromParticipants,
+  CHANNEL_MESSAGES,
+  CHANNEL_WHATSAPP,
+  readRecentMessageDirections,
+  readRecentThreads,
+  DEFAULT_DIRECTIONS_SCAN_LIMIT,
   mergeThreadItems,
   windowThreadItems,
   resolveMessagesChatIds,
@@ -992,7 +2060,13 @@ module.exports = {
   readContactCardRefs,
   stripAttachmentPlaceholders,
   transcodeHeicToJpeg,
+  transcodeHeicToJpegCached,
+  transcodeHeicToJpegAsync,
+  prewarmHeicTranscodes,
+  configureAttachmentCache,
+  pruneAttachmentCache,
   encodeImageAttachment,
+  encodeVideoAttachment,
   enrichPageAttachments,
   DEFAULT_THREAD_LOOKBACK_DAYS,
   DEFAULT_THREAD_SCAN_LIMIT,

@@ -263,6 +263,8 @@ SELECT
     m.attributedBody       AS attributed_body,
     m.handle_id            AS handle_id,
     m.is_from_me           AS is_from_me,
+    m.is_read              AS is_read,
+    m.item_type            AS item_type,
     ${dateSecs}            AS mac_seconds
 FROM chat_message_join cmj
 JOIN message m ON m.ROWID = cmj.message_id

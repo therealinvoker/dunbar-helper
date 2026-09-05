@@ -35,6 +35,9 @@ const {
   phoneMatchKey,
 } = require('../utils');
 const { MessageSource } = require('./base');
+// Shared phone/email → contact index, so a WhatsApp thread folds onto the same card as that person's
+// SMS thread through the identical last-10-digit match key the Messages readers use.
+const { buildContactIndex } = require('./messagesSearch');
 
 // The WhatsApp shared Group Container: ChatStorage.sqlite, LID.sqlite, and the on-disk Media/Profile
 // picture files all live here (siblings). Deriving everything from ONE container path keeps the photo
@@ -47,6 +50,37 @@ const DEFAULT_WHATSAPP_CONTAINER = path.join(
 );
 
 const DEFAULT_WHATSAPP_DB = path.join(DEFAULT_WHATSAPP_CONTAINER, 'ChatStorage.sqlite');
+
+// Root that `ZWAMEDIAITEM` paths are relative to. The stored values look like
+// "Media/<jid>/a/b/<uuid>.jpg" and resolve under the container's `Message` directory — NOT the
+// container itself. Getting this wrong makes every media file look absent (the paths are all still in
+// the DB), so it is a named constant rather than an inline join.
+const WHATSAPP_MEDIA_SUBDIR = 'Message';
+
+// WhatsApp does NOT keep full media forever: the desktop app prunes older originals and keeps only the
+// tiny `.thumb` sibling, while the real file stays on the phone. Measured against the live store, full
+// originals survive for RECENT messages and vanish beyond ~90 days:
+//     window     photo   video   gif
+//     last 30d     22%     44%   10/10
+//     beyond 1y     0%      0%     0/15
+// GIFs are the happy case — they are small enough (median ~112KB) that every one inside the 90-day
+// window still has its original, which is exactly the window the Today inbox shows.
+//
+// Consequence for this reader: ALWAYS fall back to the thumbnail, and never assume the original is
+// there just because the DB recorded a path for it.
+
+// Per-file ceiling for inlining a WhatsApp GIF's MP4 as a `data:` URI. WhatsApp transcodes every sent
+// GIF to MP4 (`ZMESSAGETYPE` 11 always reports `video/mp4`), so an animated GIF can only be delivered
+// as a looping video. Those files are tiny — 112KB median, 200KB max in the live store — so 2MB is a
+// generous bound that still refuses a mislabeled real video. Genuine videos (type 2, 3.4MB median and
+// up to 84MB) are NEVER inlined; they render as their poster frame instead.
+const WHATSAPP_INLINE_VIDEO_MAX_BYTES = 2 * 1024 * 1024;
+
+// WhatsApp's Core Data media type codes, confirmed against the live store by their recorded mime:
+// 1 → image/jpeg (3127 rows), 2 → video/mp4 (692), 11 → video/mp4 but semantically a GIF (35).
+const WA_TYPE_PHOTO = 1;
+const WA_TYPE_VIDEO = 2;
+const WA_TYPE_GIF = 11;
 
 // Phone → lid mapping lives in a SEPARATE store (not ChatStorage). `ZWAZACCOUNT.ZPHONENUMBER` (digits,
 // no leading '+') → `ZWAZACCOUNT.ZIDENTIFIER` ("<lid>@lid"). NOTE: the dedicated `ZWAPHONENUMBERLIDPAIR`
@@ -147,6 +181,98 @@ function extractWhatsAppText(row) {
   return '[Attachment]';
 }
 
+/**
+ * PURE (modulo the injected existence/size probes): resolve ONE WhatsApp media row to a renderable
+ * attachment ref, in the same internal shape `messagesThread.enrichPageAttachments` already encodes
+ * for chat.db — so WhatsApp media rides the existing `data:` URI pipeline (CSP-safe transport, byte
+ * ceiling, aspect-ratio decode) instead of growing a second one.
+ *
+ * Resolution per type, always preferring the full original and always willing to fall back to the
+ * `.thumb` sibling (see WHATSAPP_INLINE_VIDEO_MAX_BYTES's note on pruning):
+ *   * GIF (11)   → the original MP4 as a VIDEO ref (WhatsApp transcodes every GIF to MP4, so this is
+ *                  the only way to animate it), postered by the thumb. Falls back to a still thumb.
+ *   * Photo (1)  → the original image. `mediaMime` is trusted only when it is a web-renderable type;
+ *                  anything else (HEIC, absent, mislabeled) is marked `sniff` so the shared encoder
+ *                  classifies it from its magic bytes and transcodes HEIC exactly as chat.db does.
+ *   * Video (2)  → the thumb ONLY, as a poster frame. Real videos run to 84MB in the live store and
+ *                  must never be inlined as a `data:` URI.
+ *
+ * `lowRes` marks a 48–140px thumb standing in for an absent original, so the UI can render it at a
+ * compact size instead of upscaling a postage stamp to bubble width.
+ *
+ * @param {{ messageType?: number|null, mediaPath?: string|null, thumbPath?: string|null,
+ *           mediaMime?: string|null, aspectRatio?: number|null }} row
+ * @param {{ mediaRoot?: string, existsSync?: Function, statSync?: Function }} [opts]
+ * @returns {{ path: string, mime?: string, sniff?: boolean, kind?: string, poster?: string,
+ *             lowRes?: boolean, maxBytes?: number, aspectRatio?: number }|null}
+ */
+function whatsappMediaRef(row, opts = {}) {
+  const {
+    mediaRoot = path.join(DEFAULT_WHATSAPP_CONTAINER, WHATSAPP_MEDIA_SUBDIR),
+    existsSync = fs.existsSync,
+    statSync = fs.statSync,
+  } = opts;
+  const type = row && row.messageType != null ? Number(row.messageType) : null;
+  if (type !== WA_TYPE_PHOTO && type !== WA_TYPE_VIDEO && type !== WA_TYPE_GIF) return null;
+
+  const resolve = (rel) => {
+    const r = typeof rel === 'string' ? rel.trim() : '';
+    if (!r) return null;
+    // Absolute paths are stored occasionally; join only genuinely relative ones.
+    const abs = path.isAbsolute(r) ? r : path.join(mediaRoot, r);
+    try {
+      return existsSync(abs) ? abs : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const full = resolve(row.mediaPath);
+  const thumb = resolve(row.thumbPath);
+  const ratio = Number.isFinite(Number(row.aspectRatio)) && Number(row.aspectRatio) > 0
+    ? Number(row.aspectRatio)
+    : undefined;
+  const stillThumb = () => (thumb ? { path: thumb, mime: 'image/jpeg', lowRes: true, aspectRatio: ratio } : null);
+
+  if (type === WA_TYPE_GIF) {
+    if (full) {
+      let bytes = null;
+      try {
+        const st = statSync(full);
+        bytes = st && Number.isFinite(st.size) ? st.size : null;
+      } catch {
+        bytes = null;
+      }
+      if (bytes == null || bytes <= WHATSAPP_INLINE_VIDEO_MAX_BYTES) {
+        return {
+          kind: 'video',
+          path: full,
+          mime: 'video/mp4',
+          poster: thumb || undefined,
+          maxBytes: WHATSAPP_INLINE_VIDEO_MAX_BYTES,
+          aspectRatio: ratio,
+        };
+      }
+    }
+    return stillThumb();
+  }
+
+  if (type === WA_TYPE_PHOTO) {
+    if (full) {
+      const mime = typeof row.mediaMime === 'string' ? row.mediaMime.trim().toLowerCase() : '';
+      const webRenderable =
+        mime === 'image/jpeg' || mime === 'image/png' || mime === 'image/gif' || mime === 'image/webp';
+      return webRenderable
+        ? { path: full, mime, aspectRatio: ratio }
+        : { path: full, sniff: true, aspectRatio: ratio };
+    }
+    return stillThumb();
+  }
+
+  // WA_TYPE_VIDEO: poster frame only.
+  return stillThumb();
+}
+
 /** Build the SQL that lists every 1:1 (person) chat session's PK + JID, so we can match in JS. */
 function buildSessionQuery() {
   return `
@@ -229,13 +355,246 @@ SELECT
     m.ZISFROMME     AS is_from_me,
     m.ZGROUPMEMBER  AS group_member,
     m.ZFROMJID      AS from_jid,
-    ${dateSecs}     AS mac_seconds
+    ${dateSecs}     AS mac_seconds,
+    mi.ZMEDIALOCALPATH AS media_path,
+    mi.ZXMPPTHUMBPATH  AS thumb_path,
+    mi.ZVCARDSTRING    AS media_mime,
+    mi.ZASPECTRATIO    AS aspect_ratio
 FROM ZWAMESSAGE m
+LEFT JOIN ZWAMEDIAITEM mi ON mi.ZMESSAGE = m.Z_PK
 WHERE m.ZCHATSESSION IN (${idList})
   AND ${dateSecs} >= ${cutoffMacSeconds}${cursorClause}
 ORDER BY mac_seconds DESC
 LIMIT ${scanLimit}
 `;
+}
+
+// ── Recent per-thread state, for the Today unified inbox ──
+//
+// The WhatsApp analogue of messagesThread.js's `readRecentThreads`: one bounded read that yields each
+// recent 1:1 thread's latest message (recency + direction + unread + snippet). WhatsApp makes this far
+// cheaper than chat.db does, because `ZWACHATSESSION` already denormalizes the pointer to its own
+// newest message (`ZLASTMESSAGE`) — so this is a single join over ~one row per chat instead of a scan
+// over the message table.
+//
+// TWO session columns look tempting here and are BOTH unusable; read the message row instead:
+//   * `ZLASTMESSAGEDATE` — observed corrupt in the live store (one session held 221707330725, a year
+//     ~9026, where its real newest message was 808666725; same fractional part, wrong scale). It is
+//     not an ns-vs-seconds mismatch `macDateSecondsExpr` would fix, and a bogus future date would pin
+//     that row to the top of the inbox permanently. `ZWAMESSAGE.ZMESSAGEDATE` is correct.
+//   * `ZLASTMESSAGETEXT` — NOT text. It holds a protobuf/base64 blob ("GAAqBAgAGABAn/z/…"), so it
+//     would render as garbage. `ZWAMESSAGE.ZTEXT` is the real body.
+//
+// Sessions whose `ZLASTMESSAGE` is null (11 of 525 in the live store — emptied or never-used threads)
+// drop out via the inner join, which is what we want: no last message, nothing to show.
+const WHATSAPP_UNREAD_SESSION_LIMIT = 2000; // sanity cap on sessions examined
+
+/**
+ * Build the SQL for every recent 1:1 session's latest message. Bounded by the same lookback floor as
+ * the rest of this module and capped for safety. Group chats are excluded by the JID suffix filter.
+ * Archived chats are NOT excluded — an archived thread with a recent message is still a real
+ * conversation (and `ZHIDDEN` is 0 for every 1:1 session in practice).
+ */
+function buildRecentSessionsQuery(
+  cutoffMacSeconds,
+  sessionLimit = WHATSAPP_UNREAD_SESSION_LIMIT,
+  jidSuffix = PERSONAL_JID_SUFFIX,
+) {
+  const dateSecs = macDateSecondsExpr('m.ZMESSAGEDATE');
+  return `
+SELECT
+    s.ZCONTACTJID   AS jid,
+    s.ZPARTNERNAME  AS partner_name,
+    s.ZUNREADCOUNT  AS unread_count,
+    m.ZTEXT         AS text,
+    m.ZMESSAGETYPE  AS message_type,
+    m.ZISFROMME     AS is_from_me,
+    ${dateSecs}     AS mac_seconds
+FROM ZWACHATSESSION s
+JOIN ZWAMESSAGE m ON m.Z_PK = s.ZLASTMESSAGE
+WHERE s.ZCONTACTJID LIKE '%${jidSuffix}'
+  AND ${dateSecs} >= ${cutoffMacSeconds}
+ORDER BY mac_seconds DESC
+LIMIT ${sessionLimit}
+`;
+}
+
+/**
+ * Read recent WhatsApp GROUP threads (`@g.us`), for the Today inbox's group tier. Same shape as the
+ * 1:1 reader, minus contact matching — a group has no single person behind it, so it is identified by
+ * its JID and titled from `ZPARTNERNAME` (WhatsApp names 1:1 fallbacks with the phone number, but a
+ * group's partner name IS its real group name).
+ *
+ * `unread` uses the SAME rule as everywhere else in the inbox — the session carries unread messages AND
+ * its latest message is inbound — so "unread" means one thing across 1:1, unsaved, and group rows. Note
+ * that the session's `ZUNREADCOUNT` is deliberately NOT surfaced as a number: one busy group (120 unread
+ * in the live store) would otherwise dominate the Dock badge, so a group counts once.
+ *
+ * @returns {Map<string, {jid:string,name:string|null,macSeconds:number,isFromMe:boolean,unread:boolean,snippet:string}>}
+ *          keyed by group JID
+ */
+function readRecentWhatsAppGroups({ db, cutoffMacSeconds, sessionLimit }) {
+  const out = new Map();
+  const sql = buildRecentSessionsQuery(cutoffMacSeconds, sessionLimit, GROUP_JID_SUFFIX);
+  for (const row of db.prepare(sql).all()) {
+    const jid = row && row.jid ? String(row.jid) : '';
+    if (!jid) continue;
+    const macSeconds = Number(row.mac_seconds);
+    if (!Number.isFinite(macSeconds)) continue;
+    const isFromMe = !!row.is_from_me;
+    const name = typeof row.partner_name === 'string' && row.partner_name.trim()
+      ? row.partner_name.trim()
+      : null;
+    out.set(jid, {
+      jid,
+      name,
+      macSeconds,
+      isFromMe,
+      unread: !isFromMe && Number(row.unread_count) > 0,
+      snippet: extractWhatsAppText({ text: row.text, messageType: row.message_type }),
+    });
+  }
+  return out;
+}
+
+/**
+ * True when `ZPARTNERNAME` is a real human name rather than WhatsApp's fallback rendering of the
+ * number itself. For a contact WhatsApp can't name, `ZPARTNERNAME` is the formatted phone wrapped in
+ * bidi control marks (e.g. "\u202a+44 7876 137368\u202c"), which must NOT be treated as a name: the
+ * app uses the name purely as the AUTO-FILE gate, so passing a phone-shaped string through would file
+ * a stranger as a contact. PURE.
+ */
+function isHumanPartnerName(raw) {
+  if (typeof raw !== 'string') return false;
+  // Strip the bidi/formatting controls WhatsApp wraps phone renderings in, then require a letter:
+  // "+44 7876 137368" has none, "Paola Velasquez Holmes" does. Unicode-aware, so non-Latin names pass.
+  return /\p{L}/u.test(raw.replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, ''));
+}
+
+/**
+ * Read each recent 1:1 WhatsApp thread's latest message, split into threads that belong to a known
+ * contact (`matched`, keyed by personId) and threads that don't (`unmatched`, keyed by the E.164
+ * phone). Mirrors the shape `readRecentThreads` returns for chat.db so the two can be merged.
+ *
+ * WhatsApp is phone-keyed throughout (a 1:1 JID's local part IS the E.164 number without the "+"), so
+ * matching folds through the same `phoneMatchKey` last-10-digit index the iMessage reader uses and a
+ * person's WhatsApp thread lands on the same card as their SMS thread.
+ *
+ * `unread` mirrors WhatsApp's own badge the way the iMessage reader mirrors the Messages blue dot: the
+ * session carries a positive `ZUNREADCOUNT` AND its latest message is inbound. Requiring inbound too
+ * keeps a thread you've already replied to from counting (in the live store no session ever has
+ * unread > 0 with an outbound latest message, so this only ever guards against drift).
+ *
+ * @param {object}   o
+ * @param {object}   o.db                 an open ChatStorage.sqlite read handle
+ * @param {Array}    o.contacts           `[{ personId, name, values: string[] }]` from appdb
+ * @param {number}   o.cutoffMacSeconds   lookback floor, Mac-absolute seconds
+ * @param {number}   [o.sessionLimit]     cap on sessions examined
+ * @returns {{ matched: Map<string, {macSeconds:number,isFromMe:boolean,unread:boolean,snippet:string}>,
+ *             unmatched: Map<string, {macSeconds:number,isFromMe:boolean,unread:boolean,snippet:string,name:string|null}> }}
+ */
+function readRecentWhatsAppThreads({ db, contacts, cutoffMacSeconds, sessionLimit }) {
+  const matched = new Map();
+  const unmatched = new Map();
+  const unmatchedJids = new Map(); // phone → jid, for the first-message aggregate below
+  const index = buildContactIndex(Array.isArray(contacts) ? contacts : []);
+
+  for (const row of db.prepare(buildRecentSessionsQuery(cutoffMacSeconds, sessionLimit)).all()) {
+    const jid = row && row.jid ? String(row.jid) : '';
+    const phone = jidToPhone(row && row.jid);
+    if (!phone) continue;
+    const macSeconds = Number(row.mac_seconds);
+    if (!Number.isFinite(macSeconds)) continue;
+    const isFromMe = !!row.is_from_me;
+    const latest = {
+      macSeconds,
+      isFromMe,
+      unread: !isFromMe && Number(row.unread_count) > 0,
+      snippet: extractWhatsAppText({ text: row.text, messageType: row.message_type }),
+    };
+
+    const owner = index.phone.get(phoneMatchKey(phone));
+    if (owner) {
+      // Same number can appear under more than one JID form (phone vs migrated); newest wins.
+      const prev = matched.get(owner.personId);
+      if (!prev || latest.macSeconds > prev.macSeconds) matched.set(owner.personId, latest);
+      continue;
+    }
+    const name = isHumanPartnerName(row.partner_name) ? String(row.partner_name).trim() : null;
+    const prev = unmatched.get(phone);
+    if (!prev || latest.macSeconds > prev.macSeconds) unmatched.set(phone, { ...latest, name });
+    if (jid) unmatchedJids.set(phone, jid);
+  }
+
+  // The TRUE first-message date per unsaved WhatsApp thread, unbounded by the recency cutoff, so a
+  // long-standing WhatsApp relationship that merely resurfaced is not mistaken for a brand-new contact
+  // and auto-filed into the "New" circle (see `ensureMessagesContact`). Best-effort: absence just means
+  // "treat as possibly new".
+  const earliestByJid = earliestSecondsByJid(db, [...unmatchedJids.values()]);
+  for (const [phone, jid] of unmatchedJids) {
+    const entry = unmatched.get(phone);
+    const secs = earliestByJid.get(jid);
+    if (entry && Number.isFinite(secs)) entry.firstSeenMacSeconds = secs;
+  }
+  return { matched, unmatched };
+}
+
+/**
+ * The earliest message mac-second per WhatsApp session JID, GROUP BY session, with NO recency cutoff —
+ * the relationship's true first-contact date. Empty map on any error or empty input.
+ * @returns {Map<string, number>} jid → earliest mac_seconds
+ */
+function earliestSecondsByJid(db, jids) {
+  const out = new Map();
+  if (!Array.isArray(jids) || jids.length === 0) return out;
+  const escaped = jids
+    .filter((j) => typeof j === 'string' && j.length > 0)
+    .map((j) => `'${j.replace(/'/g, "''")}'`);
+  if (escaped.length === 0) return out;
+  const dateSecs = macDateSecondsExpr('m.ZMESSAGEDATE');
+  const sql = `
+SELECT s.ZCONTACTJID AS jid, MIN(${dateSecs}) AS first_mac_seconds
+FROM ZWACHATSESSION s
+JOIN ZWAMESSAGE m ON m.ZCHATSESSION = s.Z_PK
+WHERE s.ZCONTACTJID IN (${escaped.join(',')})
+GROUP BY s.Z_PK`;
+  try {
+    for (const r of db.prepare(sql).all()) {
+      const jid = r && r.jid ? String(r.jid) : '';
+      const secs = Number(r.first_mac_seconds);
+      if (jid && Number.isFinite(secs)) out.set(jid, secs);
+    }
+  } catch {
+    // Schema drift / locked read — degrade to no first-seen data rather than throwing.
+  }
+  return out;
+}
+
+/**
+ * Resolve the WhatsApp session PK(s) for one or more explicit group JIDs (e.g. "<id>@g.us"). Unlike
+ * {@link resolveGroupSessionPks} — which finds groups a contact BELONGS to via membership — this maps
+ * a KNOWN group directly to its session PK so its whole thread can be read, regardless of whether the
+ * user's own phone is a phone-identifiable member. Read-only; degrades to [] on any error.
+ * @param {object} db  a better-sqlite3 handle
+ * @param {string[]} jids  group contact JIDs
+ * @returns {number[]} matching session PKs
+ */
+function resolveSessionPksByJid(db, jids) {
+  if (!Array.isArray(jids) || jids.length === 0) return [];
+  const escaped = jids
+    .filter((j) => typeof j === 'string' && j.length > 0)
+    .map((j) => `'${j.replace(/'/g, "''")}'`);
+  if (escaped.length === 0) return [];
+  const sql = `SELECT Z_PK AS pk FROM ZWACHATSESSION WHERE ZCONTACTJID IN (${escaped.join(',')})`;
+  try {
+    return db
+      .prepare(sql)
+      .all()
+      .map((r) => Number(r.pk))
+      .filter((n) => Number.isFinite(n));
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -366,14 +725,21 @@ function resolveSessionPks(db, contactValues) {
  * @param {number}   opts.cutoffMacSeconds  lookback floor (mac-seconds)
  * @param {number}   [opts.scanLimit]       max rows examined this page
  * @param {number}   [opts.beforeMacSeconds] recency cursor — only rows strictly older than this
+ * @param {string}   [opts.mediaRoot]       root that ZWAMEDIAITEM paths resolve under (`<container>/Message`)
+ * @param {Function} [opts.existsSync]      fs seam for media presence (tests inject a fake)
+ * @param {Function} [opts.statSync]        fs seam for the inline-video size gate
  * @returns {{ items: object[], scanCapped: boolean, groupsAvailable: boolean }}
  */
 function readWhatsAppThread({
   db,
   contactValues,
+  groupJids,
   cutoffMacSeconds,
   scanLimit = DEFAULT_THREAD_SCAN_LIMIT,
   beforeMacSeconds,
+  mediaRoot = path.join(DEFAULT_WHATSAPP_CONTAINER, WHATSAPP_MEDIA_SUBDIR),
+  existsSync = fs.existsSync,
+  statSync = fs.statSync,
 }) {
   const onePks = resolveSessionPks(db, contactValues);
 
@@ -389,6 +755,13 @@ function readWhatsAppThread({
   try {
     const memberRows = db.prepare(buildGroupMemberQuery()).all();
     groupPks = resolveGroupSessionPks(memberRows, contactValues);
+    // Explicit group JIDs (opening a KNOWN group directly, e.g. from the Today inbox) join by session
+    // PK rather than by membership, so a group whose only phone-identifiable member is unmatchable
+    // still opens. Merge + dedupe with the membership-derived PKs.
+    if (Array.isArray(groupJids) && groupJids.length > 0) {
+      const byJid = resolveSessionPksByJid(db, groupJids);
+      if (byJid.length > 0) groupPks = [...new Set([...groupPks.map(Number), ...byJid])];
+    }
     if (groupPks.length > 0) {
       const groupPkSet = new Set(groupPks.map(Number));
       memberMap = buildGroupMemberMap(memberRows, groupPkSet);
@@ -414,7 +787,21 @@ function readWhatsAppThread({
     const session = r.session != null ? Number(r.session) : null;
     const isGroup = session != null && groupPkSet.has(session);
     const isFromMe = !!r.is_from_me;
-    return {
+    // Media ref (photo / GIF / video poster), resolved off disk and encoded downstream by the shared
+    // `enrichPageAttachments` pass — so only the WINDOWED page ever reads files.
+    const mediaRef = whatsappMediaRef(
+      {
+        messageType: r.message_type,
+        mediaPath: r.media_path,
+        thumbPath: r.thumb_path,
+        mediaMime: r.media_mime,
+        aspectRatio: r.aspect_ratio,
+      },
+      { mediaRoot, existsSync, statSync },
+    );
+    const type = r.message_type != null ? Number(r.message_type) : null;
+    const rawText = typeof r.text === 'string' && r.text.trim().length > 0 ? r.text : null;
+    const item = {
       source: 'whatsapp',
       id: `whatsapp:${Number(r.rowid)}`,
       messageRowId: Number(r.rowid),
@@ -427,6 +814,19 @@ function readWhatsAppThread({
       chatName: isGroup ? sessionName.get(session) || null : null,
       senderName: isGroup && !isFromMe ? resolveWaSenderName(r.group_member, r.from_jid, memberMap, pushMap) : null,
     };
+    if (mediaRef) {
+      item._imageRefs = [mediaRef];
+      // The bracketed placeholder ("[Photo]", "[GIF]") exists so a media row is never blank, and it
+      // becomes redundant chrome once the picture itself renders. But whether it renders is only known
+      // AFTER encoding (the file can still be unreadable), so flag the intent and let
+      // `enrichPageAttachments` drop the text only on success — otherwise a failed encode would leave
+      // a bubble containing nothing at all, the very thing the placeholder is there to prevent.
+      //
+      // Two rows keep their text regardless: one with a real caption (never ours to remove), and a
+      // real video, where the attachment is just a still frame and the label is what says it plays.
+      if (!rawText && type !== WA_TYPE_VIDEO) item._placeholderOnly = true;
+    }
+    return item;
   });
   return { items, scanCapped: rows.length >= scanLimit, groupsAvailable };
 }
@@ -688,6 +1088,25 @@ function buildWhatsAppPhotoIndex(phoneValues, opts = {}) {
   return out;
 }
 
+/**
+ * Memo for the {@link WhatsAppSource#isAvailable} read probe, keyed by store path.
+ *
+ * `canRead` OPENS ChatStorage.sqlite, prepares a statement, runs it and closes again — on a real
+ * 30MB store that measured 387ms, and it was the single largest `prepare` cost in a profile of the
+ * desktop main process, because a fresh `WhatsAppSource(...).isAvailable()` runs on EVERY thread open
+ * (see lib/messages.js getThread) as well as the source checklist. The answer is a capability, not
+ * data: if the file opened and had the expected schema a moment ago, it still does. Short TTL so a
+ * genuinely broken/upgraded store is re-probed soon, and callers that need certainty can clear it via
+ * {@link resetWhatsAppAvailabilityCache}.
+ */
+const READABLE_PROBE_TTL_MS = 60 * 1000;
+const readableProbeCache = new Map();
+
+/** Drop the availability memo (tests, and any caller that just replaced the store). */
+function resetWhatsAppAvailabilityCache() {
+  readableProbeCache.clear();
+}
+
 class WhatsAppSource extends MessageSource {
   constructor(dbPath = DEFAULT_WHATSAPP_DB, { lidDbPath, containerDir } = {}) {
     super();
@@ -700,10 +1119,18 @@ class WhatsAppSource extends MessageSource {
   }
 
   isAvailable() {
+    // The existence check stays LIVE (a stat is free), so a removed store is reported immediately and
+    // the memo below can never answer "available" for a file that's gone.
     if (!fs.existsSync(this.dbPath)) {
       return false;
     }
-    return canRead(this.dbPath, 'SELECT 1 FROM ZWACHATSESSION LIMIT 1');
+    const cached = readableProbeCache.get(this.dbPath);
+    if (cached && Date.now() - cached.at < READABLE_PROBE_TTL_MS) {
+      return cached.readable;
+    }
+    const readable = canRead(this.dbPath, 'SELECT 1 FROM ZWACHATSESSION LIMIT 1');
+    readableProbeCache.set(this.dbPath, { at: Date.now(), readable });
+    return readable;
   }
 
   fetchContacts(since) {
@@ -755,6 +1182,7 @@ class WhatsAppSource extends MessageSource {
 
 module.exports = {
   WhatsAppSource,
+  resetWhatsAppAvailabilityCache,
   DEFAULT_WHATSAPP_DB,
   DEFAULT_WHATSAPP_CONTAINER,
   DEFAULT_WHATSAPP_LID_DB,
@@ -773,6 +1201,9 @@ module.exports = {
   whatsAppPhotoFileToDataUri,
   buildWhatsAppPhotoIndex,
   extractWhatsAppText,
+  whatsappMediaRef,
+  WHATSAPP_MEDIA_SUBDIR,
+  WHATSAPP_INLINE_VIDEO_MAX_BYTES,
   buildSessionQuery,
   buildSessionMetaQuery,
   buildGroupMemberQuery,
@@ -784,6 +1215,11 @@ module.exports = {
   buildPushNameMap,
   resolveWaSenderName,
   readWhatsAppThread,
+  // Recent per-thread state for the Today unified inbox
+  buildRecentSessionsQuery,
+  isHumanPartnerName,
+  readRecentWhatsAppThreads,
+  readRecentWhatsAppGroups,
   WA_MESSAGE_TYPE_PLACEHOLDERS,
   DEFAULT_THREAD_SCAN_LIMIT,
 };

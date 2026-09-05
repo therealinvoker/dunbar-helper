@@ -14,7 +14,11 @@ const path = require('node:path');
 const { ContactResolver } = require('../src/contacts');
 const { mergeContacts } = require('../src/pipeline');
 const { IMessageSource } = require('../src/sources/imessage');
-const { WhatsAppSource, jidToPhone } = require('../src/sources/whatsapp');
+const {
+  WhatsAppSource,
+  jidToPhone,
+  resetWhatsAppAvailabilityCache,
+} = require('../src/sources/whatsapp');
 const { HANDLE_PHONE } = require('../src/models');
 const makeFixture = require('./makeFixture');
 
@@ -36,6 +40,34 @@ const fetchIm = () => new IMessageSource(chatDb).fetchContacts(since);
 test('isAvailable is true for a readable ChatStorage.sqlite and false when missing', () => {
   assert.equal(new WhatsAppSource(whatsappDb).isAvailable(), true);
   assert.equal(new WhatsAppSource(path.join(tmp, 'nope.sqlite')).isAvailable(), false);
+});
+
+test('isAvailable memoizes the read probe but keeps the existence check live', () => {
+  resetWhatsAppAvailabilityCache();
+  const probe = path.join(tmp, 'probe-ChatStorage.sqlite');
+  fs.copyFileSync(whatsappDb, probe);
+
+  // The probe OPENS the store and prepares a statement (387ms on a real 30MB store), and it runs on
+  // every thread open — so the second call must not touch the DB at all.
+  let opens = 0;
+  const realOpen = fs.openSync;
+  fs.openSync = (...args) => {
+    if (String(args[0]).includes('probe-ChatStorage')) opens += 1;
+    return realOpen.apply(fs, args);
+  };
+  try {
+    assert.equal(new WhatsAppSource(probe).isAvailable(), true);
+    const afterFirst = opens;
+    assert.equal(new WhatsAppSource(probe).isAvailable(), true);
+    assert.equal(opens, afterFirst, 'a repeat availability probe must not reopen the store');
+  } finally {
+    fs.openSync = realOpen;
+  }
+
+  // Existence is still checked live, so deleting the store is reported at once despite the warm memo.
+  fs.rmSync(probe, { force: true });
+  assert.equal(new WhatsAppSource(probe).isAvailable(), false);
+  resetWhatsAppAvailabilityCache();
 });
 
 test('excludes group chats and out-of-window sessions', () => {

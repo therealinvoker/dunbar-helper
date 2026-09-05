@@ -23,6 +23,9 @@ const {
   buildAttachmentQuery,
   readImageAttachmentRefs,
   transcodeHeicToJpeg,
+  transcodeHeicToJpegCached,
+  transcodeHeicToJpegAsync,
+  prewarmHeicTranscodes,
   encodeImageAttachment,
   enrichPageAttachments,
   contactCardAttachment,
@@ -479,6 +482,215 @@ test('transcodeHeicToJpeg runs sips → JPEG bytes, size-caps, cleans up, and fa
     rm: () => {},
   });
   assert.equal(failed, null);
+});
+
+test('transcodeHeicToJpegCached spawns sips once per source, re-transcodes when the file changes', () => {
+  const jpeg = Buffer.from('JPEGBYTES');
+  let spawns = 0;
+  const cache = new Map();
+  // Fake the DISK tier so the test never touches a real cache directory — with the real one a
+  // leftover file from a previous run would serve the first call and make `spawns` 0 here.
+  const disk = new Map();
+  // `sips` is a ~356ms subprocess and a photo thread needs one per HEIC, so these tiers are what keep
+  // re-opening a conversation off the main process. Source identity is (mtime, size).
+  const opts = (mtimeMs, size, store = disk) => ({
+    cache,
+    execFile: () => {
+      spawns += 1;
+    },
+    statSync: (p) => (p === '/x/IMG.HEIC' ? { mtimeMs, size } : { size: jpeg.length }),
+    readFile: () => jpeg,
+    rm: () => {},
+    readCacheFile: (f) => {
+      if (!store.has(f)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return store.get(f);
+    },
+    writeCacheFile: (f, buf) => store.set(f, buf),
+    rename: (from, to) => {
+      store.set(to, store.get(from));
+      store.delete(from);
+    },
+    mkdir: () => {},
+  });
+
+  assert.deepEqual(transcodeHeicToJpegCached('/x/IMG.HEIC', opts(100, 9)), jpeg);
+  assert.equal(spawns, 1);
+
+  // Same file identity → served from the memo, NO second subprocess.
+  assert.deepEqual(transcodeHeicToJpegCached('/x/IMG.HEIC', opts(100, 9)), jpeg);
+  assert.equal(spawns, 1, 're-opening the same photo must not respawn sips');
+
+  // RESTART: memory tier is gone but the disk tier is warm, so a cold boot re-opening the same
+  // conversation still doesn't spawn sips. This is the case that cost 1797ms of main's boot.
+  cache.clear();
+  assert.deepEqual(transcodeHeicToJpegCached('/x/IMG.HEIC', opts(100, 9)), jpeg);
+  assert.equal(spawns, 1, 'a warm disk cache must survive losing the in-memory tier');
+
+  // Edited/replaced file (new mtime) → re-transcoded rather than serving stale pixels.
+  assert.deepEqual(transcodeHeicToJpegCached('/x/IMG.HEIC', opts(200, 9)), jpeg);
+  assert.equal(spawns, 2);
+
+  // A truncated/empty cache file (crash mid-write) is ignored rather than served as a valid photo.
+  cache.clear();
+  const corrupt = new Map();
+  for (const [k] of disk) corrupt.set(k, Buffer.alloc(0));
+  assert.deepEqual(transcodeHeicToJpegCached('/x/IMG.HEIC', opts(100, 9, corrupt)), jpeg);
+  assert.equal(spawns, 3, 'an empty cache entry must fall through to a real transcode');
+
+  // A failed transcode is NOT cached, so the next open retries it.
+  let failedSpawns = 0;
+  const failing = {
+    cache,
+    execFile: () => {
+      failedSpawns += 1;
+      throw new Error('sips: command not found');
+    },
+    statSync: () => ({ mtimeMs: 300, size: 9 }),
+    readFile: () => jpeg,
+    rm: () => {},
+    readCacheFile: () => {
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    },
+    writeCacheFile: () => {},
+    rename: () => {},
+    mkdir: () => {},
+  };
+  assert.equal(transcodeHeicToJpegCached('/y/OTHER.HEIC', failing), null);
+  assert.equal(transcodeHeicToJpegCached('/y/OTHER.HEIC', failing), null);
+  assert.equal(failedSpawns, 2, 'a failure is retried, never cached');
+});
+
+test('transcodeHeicToJpegAsync returns the JPEG bytes, and null when sips fails', async () => {
+  const jpeg = Buffer.from('ASYNCJPEG');
+  const seams = {
+    statSync: () => ({ size: jpeg.length }),
+    readFile: () => jpeg,
+    rm: () => {},
+  };
+
+  const ok = await transcodeHeicToJpegAsync('/x/IMG.HEIC', {
+    ...seams,
+    execFile: (_bin, _args, _o, done) => done(null),
+  });
+  assert.deepEqual(ok, jpeg);
+
+  // A failing subprocess drops the photo rather than rejecting — the row still renders its text.
+  const failed = await transcodeHeicToJpegAsync('/x/IMG.HEIC', {
+    ...seams,
+    execFile: (_bin, _args, _o, done) => done(new Error('sips: command not found')),
+  });
+  assert.equal(failed, null);
+});
+
+test('prewarmHeicTranscodes converts a page of HEICs CONCURRENTLY and leaves the sync path cache hits', async () => {
+  const jpeg = Buffer.from('PREWARMED');
+  const cache = new Map();
+  const disk = new Map();
+  let inFlight = 0;
+  let peakInFlight = 0;
+  let spawns = 0;
+
+  // The whole point of the prewarm is overlapping the `sips` subprocesses, so hold each one open
+  // until the next tick and record how many ran at once.
+  const seams = {
+    cache,
+    execFile: (_bin, _args, _o, done) => {
+      spawns += 1;
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      setImmediate(() => {
+        inFlight -= 1;
+        done(null);
+      });
+    },
+    statSync: (p) => (p.endsWith('.HEIC') ? { mtimeMs: 100, size: 9 } : { size: jpeg.length }),
+    readFile: () => jpeg,
+    rm: () => {},
+    existsSync: (f) => disk.has(f),
+    readCacheFile: (f) => {
+      if (!disk.has(f)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return disk.get(f);
+    },
+    writeCacheFile: (f, buf) => disk.set(f, buf),
+    rename: (from, to) => {
+      disk.set(to, disk.get(from));
+      disk.delete(from);
+    },
+    mkdir: () => {},
+  };
+
+  const page = [
+    { id: 'a', _imageRefs: [{ path: '/x/1.HEIC', mime: 'image/jpeg', transcode: true }] },
+    { id: 'b', _imageRefs: [{ path: '/x/2.HEIC', mime: 'image/jpeg', transcode: true }] },
+    { id: 'c', _imageRefs: [{ path: '/x/3.HEIC', mime: 'image/jpeg', transcode: true }] },
+    // Already-renderable JPEG needs no transcode, and the same photo twice is ONE conversion.
+    { id: 'd', _imageRefs: [{ path: '/x/plain.jpg', mime: 'image/jpeg' }] },
+    { id: 'e', _imageRefs: [{ path: '/x/1.HEIC', mime: 'image/jpeg', transcode: true }] },
+    { id: 'f', text: 'no attachments' },
+  ];
+
+  assert.equal(await prewarmHeicTranscodes(page, seams), 3);
+  assert.equal(spawns, 3, 'one spawn per DISTINCT HEIC, and never for an already-renderable image');
+  assert.ok(peakInFlight > 1, `expected overlapping sips runs, saw peak ${peakInFlight}`);
+
+  // The payoff: enrichment now finds every photo in cache and spawns nothing.
+  let syncSpawns = 0;
+  const encoded = encodeImageAttachment(
+    { path: '/x/1.HEIC', mime: 'image/jpeg', transcode: true },
+    {
+      readFile: () => jpeg,
+      statSync: seams.statSync,
+      transcodeToJpeg: (p, o) =>
+        transcodeHeicToJpegCached(p, {
+          ...seams,
+          ...o,
+          execFile: () => {
+            syncSpawns += 1;
+          },
+        }),
+    },
+  );
+  assert.equal(encoded.url, `data:image/jpeg;base64,${jpeg.toString('base64')}`);
+  assert.equal(syncSpawns, 0, 'a prewarmed photo must not respawn sips during enrichment');
+
+  // A second prewarm of the same page is free — everything is already cached.
+  assert.equal(await prewarmHeicTranscodes(page, seams), 0);
+  assert.equal(spawns, 3);
+
+  // RESTART: memory tier gone, disk tier warm → still nothing to do.
+  cache.clear();
+  assert.equal(await prewarmHeicTranscodes(page, seams), 0);
+  assert.equal(spawns, 3, 'a warm disk cache must survive losing the in-memory tier');
+});
+
+test('prewarmHeicTranscodes caps concurrency and never throws on a bad photo', async () => {
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const page = Array.from({ length: 12 }, (_, i) => ({
+    id: `m${i}`,
+    _imageRefs: [{ path: `/x/${i}.HEIC`, mime: 'image/jpeg', transcode: true }],
+  }));
+
+  const stored = await prewarmHeicTranscodes(page, {
+    cache: new Map(),
+    concurrency: 3,
+    existsSync: () => false,
+    statSync: () => ({ mtimeMs: 1, size: 9 }),
+    // Every conversion fails: the page must still resolve, with nothing cached.
+    transcode: () => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      return new Promise((resolve) =>
+        setImmediate(() => {
+          inFlight -= 1;
+          resolve(null);
+        }),
+      );
+    },
+  });
+
+  assert.equal(stored, 0, 'a failed transcode is never cached, so the sync path retries it');
+  assert.ok(peakInFlight <= 3, `concurrency cap breached: peak ${peakInFlight}`);
 });
 
 test('encodeImageAttachment transcodes a HEIC ref to a data:image/jpeg URI, and falls back to null', () => {

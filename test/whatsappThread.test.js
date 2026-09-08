@@ -120,6 +120,27 @@ test('resolveSessionPks returns [] when no phone value matches any 1:1 session',
   assert.deepEqual(pks, []);
 });
 
+test('resolveSessionPks resolves a @lid session via its ZCONTACTIDENTIFIER phone', () => {
+  // A person whose chat migrated to a "@lid" identity: the JID is opaque, but the paired phone JID in
+  // ZCONTACTIDENTIFIER lets us match their contact value and open the thread. Without this, tapping
+  // the row (once it finally shows) would find no session.
+  const fakeLidDb = {
+    prepare(sql) {
+      return {
+        all() {
+          if (sql.includes('FROM ZWACHATSESSION') && !sql.includes('ZPARTNERNAME')) {
+            return [{ pk: 42, jid: '33840819110048@lid', identifier: '8613556460407@s.whatsapp.net' }];
+          }
+          return [];
+        },
+      };
+    },
+  };
+  assert.deepEqual(resolveSessionPks(fakeLidDb, ['+86 135 5646 0407']), [42]);
+  // The opaque LID digits must NOT be treated as a phone (would never match, or match the wrong card).
+  assert.deepEqual(resolveSessionPks(fakeLidDb, ['33840819110048']), []);
+});
+
 test('resolveGroupSessionPks matches groups via a phone-JID member, skipping @lid-only members', () => {
   // Alice is a phone-JID member of the group → resolved. Cathy is only in the group under an @lid jid.
   const forAlice = resolveGroupSessionPks(GROUP_MEMBER_ROWS, ['+16045551234']);

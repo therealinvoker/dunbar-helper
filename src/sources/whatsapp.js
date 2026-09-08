@@ -38,6 +38,7 @@ const { MessageSource } = require('./base');
 // Shared phone/email → contact index, so a WhatsApp thread folds onto the same card as that person's
 // SMS thread through the identical last-10-digit match key the Messages readers use.
 const { buildContactIndex } = require('./messagesSearch');
+const { detectSelfIntroNameFromThread } = require('../selfIntroName');
 
 // The WhatsApp shared Group Container: ChatStorage.sqlite, LID.sqlite, and the on-disk Media/Profile
 // picture files all live here (siblings). Deriving everything from ONE container path keeps the photo
@@ -139,6 +140,28 @@ function jidToPhone(jid) {
   if (!jid) return '';
   const local = String(jid).split('@')[0];
   return local.replace(/\D/g, '');
+}
+
+/**
+ * Recover the E.164 phone digits for a 1:1 session across BOTH identity forms WhatsApp uses:
+ *   • phone JID   ("<e164>@s.whatsapp.net") → the number IS the JID's local part.
+ *   • privacy LID ("<lid>@lid")            → the JID's local part is an OPAQUE identifier, NOT a
+ *     number, so `jidToPhone` on it yields garbage. The paired phone JID lives in the session's
+ *     `ZCONTACTIDENTIFIER` ("<e164>@s.whatsapp.net"), so the real number is read from there.
+ *
+ * WhatsApp migrates conversations to LID identities for phone-number privacy, so a growing share of
+ * 1:1 chats (incl. named contacts) carry a "@lid" JID; without this they never matched a contact and
+ * never surfaced in the unified inbox. Returns '' when neither yields a phone (a LID with no paired
+ * phone identifier, a group, or a status JID). PURE.
+ */
+function personalPhoneFromSession(jid, identifier) {
+  const j = jid ? String(jid) : '';
+  if (j.endsWith(PERSONAL_JID_SUFFIX)) return jidToPhone(j);
+  if (j.endsWith(LID_JID_SUFFIX)) {
+    const id = identifier ? String(identifier) : '';
+    if (id.endsWith(PERSONAL_JID_SUFFIX)) return jidToPhone(id);
+  }
+  return '';
 }
 
 // Bounded-scan defaults for the per-person THREAD reader (distinct from the aggregate above); all
@@ -273,14 +296,20 @@ function whatsappMediaRef(row, opts = {}) {
   return stillThumb();
 }
 
-/** Build the SQL that lists every 1:1 (person) chat session's PK + JID, so we can match in JS. */
+/**
+ * Build the SQL that lists every 1:1 (person) chat session's PK, JID and paired identifier, so we can
+ * match in JS. Includes both phone-JID ("@s.whatsapp.net") and privacy-LID ("@lid") sessions; for a
+ * LID session the phone lives in `ZCONTACTIDENTIFIER` (see {@link personalPhoneFromSession}). Group
+ * ("@g.us") and status ("@lid.status") JIDs are excluded by the suffix match.
+ */
 function buildSessionQuery() {
   return `
 SELECT
-    Z_PK          AS pk,
-    ZCONTACTJID   AS jid
+    Z_PK                 AS pk,
+    ZCONTACTJID          AS jid,
+    ZCONTACTIDENTIFIER   AS identifier
 FROM ZWACHATSESSION
-WHERE ZCONTACTJID LIKE '%${PERSONAL_JID_SUFFIX}'
+WHERE ZCONTACTJID LIKE '%${PERSONAL_JID_SUFFIX}' OR ZCONTACTJID LIKE '%${LID_JID_SUFFIX}'
 `;
 }
 
@@ -398,21 +427,26 @@ const WHATSAPP_UNREAD_SESSION_LIMIT = 2000; // sanity cap on sessions examined
 function buildRecentSessionsQuery(
   cutoffMacSeconds,
   sessionLimit = WHATSAPP_UNREAD_SESSION_LIMIT,
-  jidSuffix = PERSONAL_JID_SUFFIX,
+  jidSuffixes = PERSONAL_JID_SUFFIX,
 ) {
   const dateSecs = macDateSecondsExpr('m.ZMESSAGEDATE');
+  // Accept one suffix (groups) or several (1:1 chats span "@s.whatsapp.net" AND "@lid"). Each is an
+  // exact-suffix match, so "@lid" never captures a "@lid.status" broadcast row.
+  const suffixes = Array.isArray(jidSuffixes) ? jidSuffixes : [jidSuffixes];
+  const suffixClause = suffixes.map((s) => `s.ZCONTACTJID LIKE '%${s}'`).join(' OR ');
   return `
 SELECT
-    s.ZCONTACTJID   AS jid,
-    s.ZPARTNERNAME  AS partner_name,
-    s.ZUNREADCOUNT  AS unread_count,
-    m.ZTEXT         AS text,
-    m.ZMESSAGETYPE  AS message_type,
-    m.ZISFROMME     AS is_from_me,
-    ${dateSecs}     AS mac_seconds
+    s.ZCONTACTJID        AS jid,
+    s.ZCONTACTIDENTIFIER AS identifier,
+    s.ZPARTNERNAME       AS partner_name,
+    s.ZUNREADCOUNT       AS unread_count,
+    m.ZTEXT              AS text,
+    m.ZMESSAGETYPE       AS message_type,
+    m.ZISFROMME          AS is_from_me,
+    ${dateSecs}          AS mac_seconds
 FROM ZWACHATSESSION s
 JOIN ZWAMESSAGE m ON m.Z_PK = s.ZLASTMESSAGE
-WHERE s.ZCONTACTJID LIKE '%${jidSuffix}'
+WHERE (${suffixClause})
   AND ${dateSecs} >= ${cutoffMacSeconds}
 ORDER BY mac_seconds DESC
 LIMIT ${sessionLimit}
@@ -493,15 +527,19 @@ function isHumanPartnerName(raw) {
  * @returns {{ matched: Map<string, {macSeconds:number,isFromMe:boolean,unread:boolean,snippet:string}>,
  *             unmatched: Map<string, {macSeconds:number,isFromMe:boolean,unread:boolean,snippet:string,name:string|null}> }}
  */
-function readRecentWhatsAppThreads({ db, contacts, cutoffMacSeconds, sessionLimit }) {
+function readRecentWhatsAppThreads({ db, contacts, cutoffMacSeconds, sessionLimit, ownerName }) {
   const matched = new Map();
   const unmatched = new Map();
   const unmatchedJids = new Map(); // phone → jid, for the first-message aggregate below
   const index = buildContactIndex(Array.isArray(contacts) ? contacts : []);
 
-  for (const row of db.prepare(buildRecentSessionsQuery(cutoffMacSeconds, sessionLimit)).all()) {
+  const query = buildRecentSessionsQuery(cutoffMacSeconds, sessionLimit, [
+    PERSONAL_JID_SUFFIX,
+    LID_JID_SUFFIX,
+  ]);
+  for (const row of db.prepare(query).all()) {
     const jid = row && row.jid ? String(row.jid) : '';
-    const phone = jidToPhone(row && row.jid);
+    const phone = personalPhoneFromSession(row && row.jid, row && row.identifier);
     if (!phone) continue;
     const macSeconds = Number(row.mac_seconds);
     if (!Number.isFinite(macSeconds)) continue;
@@ -536,6 +574,39 @@ function readRecentWhatsAppThreads({ db, contacts, cutoffMacSeconds, sessionLimi
     const secs = earliestByJid.get(jid);
     if (entry && Number.isFinite(secs)) entry.firstSeenMacSeconds = secs;
   }
+
+  // Self-introduced names: for unsaved threads WhatsApp couldn't name, look for a self-introduction in
+  // the counterpart's recent inbound messages (a "-Dan Levitan" sign-off, "it's Dan", "my name is …")
+  // so the inbox can SUGGEST adding them under that name. Suggestion ONLY — never auto-filed; the app
+  // confirms (see `suggestedName` handling in the Today stream). Scoped to the no-name unsaved threads
+  // to bound the scan, and the account owner's own name is rejected so "it's <me>" from an unknown
+  // number can't file a stranger under the user's own identity.
+  const needIntro = [];
+  for (const [phone, jid] of unmatchedJids) {
+    const entry = unmatched.get(phone);
+    if (entry && !entry.name) needIntro.push([phone, jid]);
+  }
+  if (needIntro.length > 0) {
+    const textsByJid = recentInboundTextsByJid(
+      db,
+      needIntro.map(([, jid]) => jid),
+      cutoffMacSeconds,
+    );
+    const ownerLc = typeof ownerName === 'string' ? ownerName.trim().toLowerCase() : '';
+    const reject = ownerLc ? (name) => name.toLowerCase() === ownerLc : undefined;
+    for (const [phone, jid] of needIntro) {
+      const texts = textsByJid.get(jid);
+      if (!texts || texts.length === 0) continue;
+      // Query is inbound-only + newest-first, so every row is the counterpart's and the newest
+      // high-confidence hit wins (see `detectSelfIntroNameFromThread`).
+      const hit = detectSelfIntroNameFromThread(
+        texts.map((text) => ({ text, isFromMe: false })),
+        { reject },
+      );
+      const entry = unmatched.get(phone);
+      if (hit && entry) entry.suggestedName = hit.name;
+    }
+  }
   return { matched, unmatched };
 }
 
@@ -566,6 +637,57 @@ GROUP BY s.Z_PK`;
     }
   } catch {
     // Schema drift / locked read — degrade to no first-seen data rather than throwing.
+  }
+  return out;
+}
+
+/** How many recent INBOUND messages per unsaved thread we scan for a self-introduction. Bounded so a
+ * long thread can't turn the inbox refresh into a full-table read; a self-intro is a greeting-era
+ * message, so the newest handful is where it lives. */
+const SELF_INTRO_SCAN_PER_THREAD = 25;
+
+/**
+ * The recent INBOUND message texts per unsaved WhatsApp session JID, newest first, capped per thread.
+ * Used ONLY to detect a self-introduced name (see {@link detectSelfIntroNameFromThread}) for threads
+ * WhatsApp couldn't name — so it is inbound-only (`ZISFROMME = 0`) and text-only (`ZTEXT NOT NULL`),
+ * which also keeps media/system rows out. Empty map on any error or empty input (degrade to "no
+ * suggestion", never throw). PURE read.
+ * @returns {Map<string, string[]>} jid → inbound texts, newest first
+ */
+function recentInboundTextsByJid(db, jids, cutoffMacSeconds, perThread = SELF_INTRO_SCAN_PER_THREAD) {
+  const out = new Map();
+  if (!Array.isArray(jids) || jids.length === 0) return out;
+  const escaped = jids
+    .filter((j) => typeof j === 'string' && j.length > 0)
+    .map((j) => `'${j.replace(/'/g, "''")}'`);
+  if (escaped.length === 0) return out;
+  const dateSecs = macDateSecondsExpr('m.ZMESSAGEDATE');
+  const cap = Math.max(1, Math.min(200, Number(perThread) || SELF_INTRO_SCAN_PER_THREAD));
+  // One flat, cutoff-bounded scan of inbound text rows for the target sessions, newest first; the
+  // per-thread cap is applied in JS so a single busy thread can't crowd out the others.
+  const sql = `
+SELECT s.ZCONTACTJID AS jid, m.ZTEXT AS text
+FROM ZWACHATSESSION s
+JOIN ZWAMESSAGE m ON m.ZCHATSESSION = s.Z_PK
+WHERE s.ZCONTACTJID IN (${escaped.join(',')})
+  AND m.ZISFROMME = 0
+  AND m.ZTEXT IS NOT NULL
+  AND ${dateSecs} >= ${cutoffMacSeconds}
+ORDER BY ${dateSecs} DESC`;
+  try {
+    for (const r of db.prepare(sql).all()) {
+      const jid = r && r.jid ? String(r.jid) : '';
+      const text = typeof r.text === 'string' ? r.text : '';
+      if (!jid || !text) continue;
+      const list = out.get(jid);
+      if (list) {
+        if (list.length < cap) list.push(text);
+      } else {
+        out.set(jid, [text]);
+      }
+    }
+  } catch {
+    // Schema drift / locked read — degrade to no self-intro data rather than throwing.
   }
   return out;
 }
@@ -678,8 +800,10 @@ function resolveWaSenderName(memberPk, fromJid, memberMap, pushMap) {
 /**
  * Match the caller's contact points to WhatsApp 1:1 session PKs. WhatsApp is phone-only, so email
  * values are ignored and phones are compared on the shared last-10-digit `phoneMatchKey` (so
- * "+1 604 555-1234" matches a JID of "16045551234@s.whatsapp.net"). Returns the numeric session PKs
- * whose JID phone matches ANY of the person's phone values.
+ * "+1 604 555-1234" matches a JID of "16045551234@s.whatsapp.net"). The phone is recovered from BOTH
+ * phone-JID and privacy-LID sessions (see {@link personalPhoneFromSession}), so a person whose chat
+ * migrated to a "@lid" identity still resolves to their thread. Returns the numeric session PKs whose
+ * phone matches ANY of the person's phone values.
  *
  * @param {{ prepare: (sql: string) => { all: () => object[] } }} db  injected read handle
  * @param {string[]} contactValues  the person's phone/email contact points
@@ -695,7 +819,7 @@ function resolveSessionPks(db, contactValues) {
   if (keys.size === 0) return [];
   const pks = [];
   for (const row of db.prepare(buildSessionQuery()).all()) {
-    const phone = jidToPhone(row.jid);
+    const phone = personalPhoneFromSession(row.jid, row.identifier);
     if (phone && keys.has(phoneMatchKey(phone))) pks.push(Number(row.pk));
   }
   return pks;
@@ -1188,6 +1312,7 @@ module.exports = {
   DEFAULT_WHATSAPP_LID_DB,
   buildAggQuery,
   jidToPhone,
+  personalPhoneFromSession,
   isGroupJid,
   // WhatsApp profile-photo reader
   buildAccountQuery,
@@ -1218,6 +1343,7 @@ module.exports = {
   // Recent per-thread state for the Today unified inbox
   buildRecentSessionsQuery,
   isHumanPartnerName,
+  recentInboundTextsByJid,
   readRecentWhatsAppThreads,
   readRecentWhatsAppGroups,
   WA_MESSAGE_TYPE_PLACEHOLDERS,

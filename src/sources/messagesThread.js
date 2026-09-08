@@ -1492,6 +1492,7 @@ function getRecentDirections(opts) {
     scanLimit = DEFAULT_DIRECTIONS_SCAN_LIMIT,
     now = new Date(),
     contactResolver,
+    ownerName,
   } = opts || {};
 
   if (!Array.isArray(contacts) || contacts.length === 0) {
@@ -1537,6 +1538,9 @@ function getRecentDirections(opts) {
       unmatchedThreads.push({
         handle,
         name,
+        // Self-intro detection is WhatsApp-only today (chat.db text isn't scanned here); keep the field
+        // present and null so the merge and the app see a uniform shape across both channels.
+        suggestedName: null,
         // `inContacts` means macOS Contacts (an existing SOURCE) can name this handle — a real person
         // whose card was deleted or never synced into Dunbar. It is deliberately the resolver's verdict
         // ALONE: a WhatsApp profile name (merged in below) must NOT set it, since being nameable on
@@ -1563,6 +1567,7 @@ function getRecentDirections(opts) {
       whatsappAvailable,
       contacts,
       cutoffMacSeconds: cutoff,
+      ownerName,
     });
   } finally {
     if (ownsDb && typeof db.close === 'function') db.close();
@@ -1693,6 +1698,7 @@ function mergeWhatsAppDirections({
   whatsappAvailable,
   contacts,
   cutoffMacSeconds,
+  ownerName,
 }) {
   // Groups from chat.db stand on their own even when WhatsApp is unavailable, so build that tier first
   // and attach it to every return path below.
@@ -1713,7 +1719,12 @@ function mergeWhatsAppDirections({
       db = openReadonly(whatsappDbPath);
       ownsDb = true;
     }
-    const { matched, unmatched } = readRecentWhatsAppThreads({ db, contacts, cutoffMacSeconds });
+    const { matched, unmatched } = readRecentWhatsAppThreads({
+      db,
+      contacts,
+      cutoffMacSeconds,
+      ownerName,
+    });
     const whatsappGroups = readRecentWhatsAppGroups({ db, cutoffMacSeconds });
     if (matched.size === 0 && unmatched.size === 0) return withGroups(messages, whatsappGroups);
 
@@ -1760,6 +1771,9 @@ function mergeWhatsAppDirections({
         byKey.set(key, {
           handle: `+${phone}`,
           name: wa.name,
+          // A self-introduced name from the thread (see `readRecentWhatsAppThreads`). Advisory ONLY —
+          // the app SUGGESTS it and never auto-files, so it is kept distinct from `name`.
+          suggestedName: wa.suggestedName || null,
           inContacts: waInContacts,
           lastMessageAt: waAt,
           firstMessageAt: waFirstAt,
@@ -1773,6 +1787,9 @@ function mergeWhatsAppDirections({
       byKey.set(key, {
         handle: prev.handle, // chat.db spelling already E.164; keep it stable as the filing handle
         name: prev.name || wa.name, // either source naming them is enough to allow auto-filing
+        // Either channel's self-intro is enough to suggest; an authoritative `name` on either side
+        // makes the suggestion moot (the app only reads `suggestedName` when `name` is null).
+        suggestedName: prev.suggestedName || wa.suggestedName || null,
         inContacts: !!prev.inContacts || waInContacts,
         lastMessageAt: waIsNewer ? waAt : prev.lastMessageAt,
         // Earliest across BOTH channels — the relationship is as old as its oldest message anywhere.

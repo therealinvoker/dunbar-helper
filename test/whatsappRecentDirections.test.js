@@ -207,6 +207,77 @@ test('an empty contact list routes every thread to unmatched', () => {
   assert.equal(unmatched.size, SESSION_ROWS.length);
 });
 
+// ── @lid (privacy identity) sessions ────────────────────────────────────────────────────────────
+//
+// WhatsApp migrates chats to a "@lid" JID whose local part is an OPAQUE id, not the phone number; the
+// paired phone JID lives in ZCONTACTIDENTIFIER. These threads were dropped entirely before — the +86
+// "why isn't this in Dunbar" bug — because the scan only looked at "@s.whatsapp.net" JIDs and derived
+// the phone from the JID's local part.
+
+test('surfaces an UNSAVED @lid thread keyed by its real E.164 (from ZCONTACTIDENTIFIER), not the LID', () => {
+  const { unmatched } = read({
+    contacts: [],
+    rows: [
+      {
+        jid: '33840819110048@lid', // opaque LID — its digits are NOT a phone number
+        identifier: '8613556460407@s.whatsapp.net', // the paired phone JID
+        partner_name: '\u202a+86 135 5646 0407\u202c', // WhatsApp renders the number ⇒ not a name
+        unread_count: 0,
+        text: null,
+        message_type: 2, // video ⇒ placeholder snippet
+        is_from_me: 0,
+        mac_seconds: 5500,
+      },
+    ],
+  });
+  assert.ok(unmatched.has('8613556460407'), 'keyed by the real number, not the LID digits');
+  assert.equal(unmatched.has('33840819110048'), false, 'the opaque LID must never be a key');
+  assert.equal(unmatched.get('8613556460407').name, null, 'a phone-shaped partner name is not a name');
+  assert.equal(unmatched.get('8613556460407').snippet, '[Video]');
+});
+
+test('folds a SAVED contact\u2019s @lid thread onto their card by phone match', () => {
+  const { matched, unmatched } = read({
+    rows: [
+      {
+        jid: '77770000@lid',
+        identifier: '16045551234@s.whatsapp.net', // Alice's number, reached via a LID chat
+        partner_name: 'Alice Adams',
+        unread_count: 1,
+        text: 'moved to lid',
+        message_type: 0,
+        is_from_me: 0,
+        mac_seconds: 6000,
+      },
+    ],
+  });
+  const alice = matched.get('p-alice');
+  assert.ok(alice, 'a LID thread must match the same card as the phone number');
+  assert.equal(alice.macSeconds, 6000);
+  assert.equal(alice.snippet, 'moved to lid');
+  assert.equal(unmatched.size, 0, 'a matched LID thread never leaks into the unsaved tier');
+});
+
+test('skips a @lid session with no paired phone identifier rather than keying it by the LID', () => {
+  const { matched, unmatched } = read({
+    contacts: [],
+    rows: [
+      {
+        jid: '33840819110048@lid',
+        identifier: null, // no phone recoverable
+        partner_name: 'Mystery',
+        unread_count: 0,
+        text: 'hi',
+        message_type: 0,
+        is_from_me: 0,
+        mac_seconds: 5500,
+      },
+    ],
+  });
+  assert.equal(matched.size, 0);
+  assert.equal(unmatched.size, 0, 'unresolvable LID is dropped, never surfaced under opaque digits');
+});
+
 // ── mergeWhatsAppDirections ─────────────────────────────────────────────────────────────────────
 
 const iMessageEnvelope = (over = {}) => ({

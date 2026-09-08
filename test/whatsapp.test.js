@@ -17,6 +17,7 @@ const { IMessageSource } = require('../src/sources/imessage');
 const {
   WhatsAppSource,
   jidToPhone,
+  personalPhoneFromSession,
   resetWhatsAppAvailabilityCache,
 } = require('../src/sources/whatsapp');
 const { HANDLE_PHONE } = require('../src/models');
@@ -131,4 +132,35 @@ test('jidToPhone strips the @s.whatsapp.net suffix to bare digits', () => {
   assert.equal(jidToPhone('120363000000000001@g.us'), '120363000000000001');
   assert.equal(jidToPhone(''), '');
   assert.equal(jidToPhone(null), '');
+});
+
+test('personalPhoneFromSession reads the number from a phone JID directly', () => {
+  assert.equal(personalPhoneFromSession('15551234567@s.whatsapp.net', null), '15551234567');
+  // The identifier (a LID here) is ignored when the JID is already a phone JID.
+  assert.equal(
+    personalPhoneFromSession('15551234567@s.whatsapp.net', '99887766@lid'),
+    '15551234567',
+  );
+});
+
+test('personalPhoneFromSession recovers the number for a LID session from ZCONTACTIDENTIFIER', () => {
+  // The bug: a "@lid" JID's local part is an opaque id, not a phone. The paired phone JID lives in
+  // ZCONTACTIDENTIFIER, so the real +86 number is read from there rather than from the LID digits.
+  assert.equal(
+    personalPhoneFromSession('33840819110048@lid', '8613556460407@s.whatsapp.net'),
+    '8613556460407',
+  );
+  assert.notEqual(personalPhoneFromSession('33840819110048@lid', '8613556460407@s.whatsapp.net'), '33840819110048');
+});
+
+test('personalPhoneFromSession returns "" for a LID with no paired phone identifier, and for non-1:1 JIDs', () => {
+  assert.equal(personalPhoneFromSession('33840819110048@lid', null), '');
+  assert.equal(personalPhoneFromSession('33840819110048@lid', ''), '');
+  // A LID whose identifier is itself another LID (no phone) cannot resolve.
+  assert.equal(personalPhoneFromSession('33840819110048@lid', '55667788@lid'), '');
+  // Group and status JIDs are not personal 1:1 sessions.
+  assert.equal(personalPhoneFromSession('120363000000000001@g.us', null), '');
+  assert.equal(personalPhoneFromSession('123@lid.status', '8613556460407@s.whatsapp.net'), '');
+  assert.equal(personalPhoneFromSession('', null), '');
+  assert.equal(personalPhoneFromSession(null, null), '');
 });

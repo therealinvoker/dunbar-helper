@@ -31,6 +31,7 @@ const {
   phoneMatchKey,
 } = require('../utils');
 const { decodeAttributedBody } = require('../attributedBody');
+const { detectSelfIntroNameFromThread } = require('../selfIntroName');
 const { buildContactIndex, resolveHandles, buildScanQuery } = require('./messagesSearch');
 const {
   readWhatsAppThread,
@@ -1238,7 +1239,14 @@ function readRecentMessageDirections(args) {
  * @returns {{ matched: Map<string, {macSeconds:number,isFromMe:boolean}>,
  *             unmatched: Map<string, {macSeconds:number,isFromMe:boolean}> }}
  */
-function readRecentThreads({ db, contacts, cutoffMacSeconds, scanLimit = DEFAULT_DIRECTIONS_SCAN_LIMIT }) {
+function readRecentThreads({
+  db,
+  contacts,
+  cutoffMacSeconds,
+  scanLimit = DEFAULT_DIRECTIONS_SCAN_LIMIT,
+  resolveName,
+  ownerName,
+}) {
   const matched = new Map();
   const unmatched = new Map();
   const groups = new Map();
@@ -1410,6 +1418,44 @@ function readRecentThreads({ db, contacts, cutoffMacSeconds, scanLimit = DEFAULT
     }
     if (firstSeen !== null) entry.firstSeenMacSeconds = firstSeen;
   }
+
+  // Self-introduced names (iMessage): the chat.db counterpart of the WhatsApp producer. For unsaved
+  // handles macOS Contacts can't name, scan the counterpart's recent INBOUND messages for a
+  // self-introduction ("it's Dan", a "- Dan Levitan" sign-off) and attach an advisory `suggestedName`.
+  // Suggestion only — never auto-filed. Gated on `resolveName` so a nameable handle is skipped (its
+  // real name wins anyway, and the app ignores `suggestedName` when a name is present), which also
+  // bounds the extra scan to genuinely unknown numbers. A self-intro that merely echoes the account
+  // owner's own name is rejected so an unknown number can't be suggested under the user's identity.
+  if (typeof resolveName === 'function' && handleToChatIds.size > 0) {
+    const targets = [];
+    for (const [handle, cids] of handleToChatIds) {
+      const entry = unmatched.get(handle);
+      if (entry && !entry.suggestedName && !resolveName(handle)) targets.push([handle, cids]);
+    }
+    if (targets.length > 0) {
+      const textsByChat = recentInboundTextsByChat(
+        db,
+        targets.flatMap(([, cids]) => cids),
+        cutoffMacSeconds,
+      );
+      const ownerLc = typeof ownerName === 'string' ? ownerName.trim().toLowerCase() : '';
+      const reject = ownerLc ? (name) => String(name).trim().toLowerCase() === ownerLc : undefined;
+      for (const [handle, cids] of targets) {
+        const texts = [];
+        for (const cid of cids) {
+          const t = textsByChat.get(cid);
+          if (t) texts.push(...t);
+        }
+        if (texts.length === 0) continue;
+        const hit = detectSelfIntroNameFromThread(
+          texts.map((text) => ({ text, isFromMe: false })),
+          { reject },
+        );
+        const entry = unmatched.get(handle);
+        if (hit && hit.name && entry) entry.suggestedName = hit.name;
+      }
+    }
+  }
   return { matched, unmatched, groups };
 }
 
@@ -1444,6 +1490,49 @@ GROUP BY cmj.chat_id`;
   } catch {
     // Older/newer schema (missing item_type on a live store, or a join surprise) — degrade to no
     // first-seen data rather than throwing; callers treat absence as "possibly new".
+  }
+  return out;
+}
+
+/** How many recent INBOUND messages per unsaved chat we scan for a self-introduction (mirror of the
+ * WhatsApp scan). Bounded so a long thread can't turn the inbox refresh into a full scan. */
+const SELF_INTRO_SCAN_PER_CHAT = 25;
+
+/**
+ * Recent INBOUND, decoded message texts per unsaved chat id, newest-first, capped per chat — the
+ * chat.db counterpart of the WhatsApp inbound-text scan. Reuses the shared bounded scan query, then
+ * keeps only inbound (`is_from_me = 0`) real messages (`item_type = 0`) with decodable text (attachment
+ * placeholders stripped, exactly as the thread reader does). Empty map on any error/empty input
+ * (degrade to "no suggestion", never throw). Used ONLY to suggest a self-introduced name for a thread
+ * macOS Contacts couldn't name.
+ * @returns {Map<number, string[]>} chatId → inbound texts, newest first
+ */
+function recentInboundTextsByChat(db, chatIds, cutoffMacSeconds, perChat = SELF_INTRO_SCAN_PER_CHAT) {
+  const out = new Map();
+  if (!Array.isArray(chatIds) || chatIds.length === 0) return out;
+  const ids = chatIds.map((c) => Number(c)).filter(Number.isFinite);
+  if (ids.length === 0) return out;
+  const cap = Math.max(1, Math.min(200, Number(perChat) || SELF_INTRO_SCAN_PER_CHAT));
+  // Bound the overall scan by (target chats × per-chat cap), with a ceiling; the exact per-chat cap is
+  // then applied in JS so one busy thread can't crowd the others out of the newest-first window.
+  const scanLimit = Math.min(ids.length * cap, DEFAULT_DIRECTIONS_SCAN_LIMIT);
+  try {
+    for (const r of db.prepare(buildScanQuery(ids, cutoffMacSeconds, scanLimit)).all()) {
+      if (r.is_from_me) continue;
+      const itemType = Number(r.item_type ?? 0);
+      if (Number.isFinite(itemType) && itemType !== 0) continue;
+      const text = stripAttachmentPlaceholders(decodeAttributedBody(r.attributed_body, r.text));
+      if (!text) continue;
+      const cid = Number(r.chat_id);
+      const list = out.get(cid);
+      if (list) {
+        if (list.length < cap) list.push(text);
+      } else {
+        out.set(cid, [text]);
+      }
+    }
+  } catch {
+    // Schema drift / locked read — degrade to no self-intro data rather than throwing.
   }
   return out;
 }
@@ -1504,11 +1593,22 @@ function getRecentDirections(opts) {
   const ownsDb = !injectedDb && db;
   try {
     const cutoff = dateToMacSeconds(new Date(now.getTime() - lookbackDays * 86_400_000));
+    // macOS Contacts resolver, hoisted so it can also GATE the iMessage self-intro scan below: a handle
+    // Contacts can name is skipped (its real name wins), so only genuinely unknown numbers are scanned.
+    const resolver = contactResolver || getCachedContactResolver();
+    const resolveName = resolver
+      ? (handle) => {
+          const r = resolver.resolve(handle, isEmail(handle) ? HANDLE_EMAIL : HANDLE_PHONE);
+          return r && r.displayName ? r.displayName : null;
+        }
+      : undefined;
     const { matched, unmatched, groups } = readRecentThreads({
       db,
       contacts,
       cutoffMacSeconds: cutoff,
       scanLimit,
+      resolveName,
+      ownerName,
     });
     const directions = [];
     for (const [personId, latest] of matched) {
@@ -1529,18 +1629,16 @@ function getRecentDirections(opts) {
     // thread may be AUTO-FILED as a contact (a Contacts-named handle is a real person whose card was
     // deleted or never synced; a nameless one is usually a business / toll-free / robocall sender that
     // must not land in the "New" circle). Null simply means "show it, don't file it".
-    const resolver = contactResolver || getCachedContactResolver();
     const unmatchedThreads = [];
     for (const [handle, latest] of unmatched) {
-      const handleType = isEmail(handle) ? HANDLE_EMAIL : HANDLE_PHONE;
-      const resolved = resolver ? resolver.resolve(handle, handleType) : null;
-      const name = resolved && resolved.displayName ? resolved.displayName : null;
+      const name = resolveName ? resolveName(handle) : null;
       unmatchedThreads.push({
         handle,
         name,
-        // Self-intro detection is WhatsApp-only today (chat.db text isn't scanned here); keep the field
-        // present and null so the merge and the app see a uniform shape across both channels.
-        suggestedName: null,
+        // Advisory self-introduced name for an unknown number that introduced itself in a message
+        // (attached by `readRecentThreads` for handles Contacts couldn't name; null otherwise). The app
+        // only uses it when `name` is null, so a real Contacts name always wins.
+        suggestedName: latest.suggestedName ?? null,
         // `inContacts` means macOS Contacts (an existing SOURCE) can name this handle — a real person
         // whose card was deleted or never synced into Dunbar. It is deliberately the resolver's verdict
         // ALONE: a WhatsApp profile name (merged in below) must NOT set it, since being nameable on
@@ -1558,10 +1656,7 @@ function getRecentDirections(opts) {
     return mergeWhatsAppDirections({
       messages: { available: true, directions, unmatched: unmatchedThreads },
       imessageGroups: groups,
-      resolveName: resolver ? (handle) => {
-        const r = resolver.resolve(handle, isEmail(handle) ? HANDLE_EMAIL : HANDLE_PHONE);
-        return r && r.displayName ? r.displayName : null;
-      } : undefined,
+      resolveName,
       whatsappDbPath,
       waDb,
       whatsappAvailable,
@@ -2060,6 +2155,7 @@ module.exports = {
   CHANNEL_WHATSAPP,
   readRecentMessageDirections,
   readRecentThreads,
+  recentInboundTextsByChat,
   DEFAULT_DIRECTIONS_SCAN_LIMIT,
   mergeThreadItems,
   windowThreadItems,

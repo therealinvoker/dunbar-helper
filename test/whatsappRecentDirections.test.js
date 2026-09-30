@@ -518,26 +518,29 @@ test('groupTitleFromParticipants uses the Contacts resolver for unsaved particip
   assert.equal(title, 'Nick Bouchard & Bob Stone');
 });
 
-test('mergeGroupThreads keeps ONLY unread groups', () => {
-  // The live store holds ~85 recent groups across both apps; surfacing the read ones would bury the
-  // actual conversations, so a group earns a row only when it has something unread.
+test('mergeGroupThreads surfaces ALL recent groups, carrying each one\'s real unread flag', () => {
+  // Recent groups behave like 1:1 rows now: a group you've already read still shows up in the inbox
+  // (recency-ordered), it just carries unread:false so it doesn't dot and doesn't feed any count.
   const imessage = new Map([
     [1, { chatGuid: 'g1', name: 'Radical Daddies', unread: true, isFromMe: false, macSeconds: 5000, participants: [] }],
     [2, { chatGuid: 'g2', name: 'Mex Fam', unread: false, isFromMe: false, macSeconds: 6000, participants: [] }],
   ]);
   const out = mergeGroupThreads(imessage, null);
-  assert.deepEqual(out.map((g) => g.name), ['Radical Daddies']);
+  // Both surface; newest-first ordering puts the read Mex Fam ahead of the unread Radical Daddies.
+  assert.deepEqual(out.map((g) => g.name), ['Mex Fam', 'Radical Daddies']);
+  assert.equal(out.find((g) => g.name === 'Radical Daddies').unread, true);
+  assert.equal(out.find((g) => g.name === 'Mex Fam').unread, false);
 });
 
 test('mergeGroupThreads counts one row per group, never per message', () => {
   // KIDSTOCK holds 120 unread messages in the live store. Counting messages would put "120" on the
-  // Dock for a single group chat.
+  // Dock for a single group chat — a group is ONE row regardless of how many messages it holds.
   const whatsapp = new Map([
     ['a@g.us', { jid: 'a@g.us', name: 'KIDSTOCK', unread: true, isFromMe: false, macSeconds: 5000, snippet: 'hi' }],
     ['b@g.us', { jid: 'b@g.us', name: 'Casa Simpática', unread: true, isFromMe: false, macSeconds: 4000, snippet: 'ok' }],
   ]);
   const out = mergeGroupThreads(null, whatsapp);
-  assert.equal(out.length, 2, 'two unread groups ⇒ two rows ⇒ badge contribution of 2');
+  assert.equal(out.length, 2, 'two groups ⇒ two rows, never one-per-message');
   assert.ok(out.every((g) => g.unread === true));
 });
 

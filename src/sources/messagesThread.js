@@ -1700,15 +1700,19 @@ function groupTitleFromParticipants(participants, resolveName) {
 }
 
 /**
- * Fold Messages + WhatsApp GROUP threads into one list for the Today inbox's group tier, keeping only
- * the UNREAD ones.
+ * Fold Messages + WhatsApp GROUP threads into one list for the Today inbox's group tier — ALL recent
+ * groups, read and unread, each carrying its true `unread` flag.
  *
- * Unread-only is deliberate and is what makes this tier usable: the live store holds 44 recent iMessage
- * groups and 41 WhatsApp groups, so surfacing every one would bury the actual conversations under ~85
- * rows of ambient group chatter. A group earns a row when it has something you haven't read.
+ * We used to keep only unread groups (to avoid burying the inbox under the ~85 recent groups both apps
+ * hold), but that hid every group you'd already read — so a group conversation vanished from the inbox
+ * the moment you opened it. Now recent groups behave like 1:1 rows: they're recency-ordered and window-
+ * trimmed by the caller (TodayStream's CONVERSATION_WINDOW_MS), the inbox's "Unread" filter tab gives
+ * the clean unread-only view, and each group carries its own `unread` flag so it dots only when it
+ * genuinely has something unread.
  *
- * Each group counts ONCE toward any badge derived from this list — never by message. One live group
- * (KIDSTOCK) holds 120 unread messages, which would otherwise read as "120" on the Dock.
+ * Read state never inflates a badge: the desktop Dock/nav badge (lib/inboxUnread.js) counts the 1:1
+ * `directions` + `unmatched` tiers only, and the app's inbox count filters on the per-row `unread`
+ * flag — so a read group contributes a row but not a count.
  *
  * @param {Map} imessageGroups  from `readRecentThreads` (keyed by chat ROWID)
  * @param {Map} whatsappGroups  from `readRecentWhatsAppGroups` (keyed by group JID)
@@ -1717,7 +1721,6 @@ function groupTitleFromParticipants(participants, resolveName) {
 function mergeGroupThreads(imessageGroups, whatsappGroups, resolveName) {
   const out = [];
   for (const g of (imessageGroups || new Map()).values()) {
-    if (!g.unread) continue;
     out.push({
       // `chatGuid` is both the identity and the reply ADDRESS (AppleScript `send … to chat id`).
       id: g.chatGuid,
@@ -1731,12 +1734,11 @@ function mergeGroupThreads(imessageGroups, whatsappGroups, resolveName) {
       participantCount: Array.isArray(g.participants) ? g.participants.length : 0,
       lastMessageAt: macAbsoluteToDate(g.macSeconds).getTime(),
       isFromMe: g.isFromMe,
-      unread: true,
+      unread: !!g.unread,
       snippet: g.snippet || '',
     });
   }
   for (const g of (whatsappGroups || new Map()).values()) {
-    if (!g.unread) continue;
     out.push({
       // The JID identifies the group, but WhatsApp offers no way to ADDRESS a send by it — a reply has
       // to be routed by the group's name, which is why an unnamed WhatsApp group can't be replied to.
@@ -1747,7 +1749,7 @@ function mergeGroupThreads(imessageGroups, whatsappGroups, resolveName) {
       participantCount: 0, // not read: WhatsApp group membership needs a separate join, unused here
       lastMessageAt: macAbsoluteToDate(g.macSeconds).getTime(),
       isFromMe: g.isFromMe,
-      unread: true,
+      unread: !!g.unread,
       snippet: g.snippet || '',
     });
   }
